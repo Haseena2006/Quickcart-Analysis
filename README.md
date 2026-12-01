@@ -104,3 +104,26 @@ npm run build
 # backend
 mvn test
 ```
+
+## Original Business Intelligence Project
+
+QuickCart originally started as an e-commerce Business Intelligence case study associated with my IBM-related internship learning experience.
+
+The original project explored:
+- Sales and revenue performance
+- Product category analysis
+- Customer ratings and returns
+- Delivery performance
+- Payment behaviour
+- Interactive dashboards and analytical reporting
+
+### Original Tools & Technologies
+
+HTML5, CSS3, JavaScript, Chart.js and IBM Cognos Analytics (internship learning).
+
+The original dashboard used demonstration records, not verified company transactions.
+
+## Current Project
+
+The current version is a full-stack rebuild using React, Spring Boot and PostgreSQL, with JWT authentication, account-scoped data and ADMIN/USER role-based category permissions.
+
