@@ -1,0 +1,106 @@
+# QuickCart Intelligence
+
+QuickCart Intelligence is a React + Vite workspace backed by Spring Boot and PostgreSQL. It provides JWT authentication, account-scoped store records, revenue analytics, product inventory and clearly separated demo records.
+
+## Features
+
+- Registration and sign-in with BCrypt-hashed passwords and JWT-protected APIs
+- Protected account profile, profile-name update and password-change endpoints
+- Per-user ownership for newly created orders and products
+- Account-specific demo records with a reset action that never deletes real records
+- Revenue, order, customer and product metrics with date filtering
+- Orders, products, customer summaries, categories, analytics and CSV reports
+- Authenticated account-specific live order events with periodic refresh fallback
+- Responsive layout with independently scrollable sidebar and main content
+- Empty-account onboarding with first-order, product and demo-data actions
+
+## Requirements
+
+- Java 21 or newer
+- Maven 3.9+
+- Node.js 20+
+- PostgreSQL 14+
+
+## Database and secrets
+
+Create the database if it does not already exist:
+
+```sql
+CREATE DATABASE quickcart_db;
+```
+
+In PowerShell, configure the database password and a private JWT signing key. Neither secret has a source-code fallback:
+
+```powershell
+$env:DB_URL="jdbc:postgresql://localhost:5432/quickcart_db"
+$env:DB_USERNAME="postgres"
+$env:DB_PASSWORD="<your PostgreSQL password>"
+$env:JWT_SECRET="<private random secret of at least 32 bytes>"
+```
+
+Flyway creates the initial schema and applies the ownership, demo-data, category and role migrations. Existing databases are baselined without dropping or recreating tables. Existing orders and products that predate account ownership are preserved with a null owner and excluded from account APIs; their owner cannot be inferred safely. Assign those records only after verifying their ownership. The role migration adds a `USER` role to existing accounts (preserving `ADMIN`), adds a `USER` default, and aborts if it encounters unsupported role values; new registrations are also `USER`.
+
+Category write access is reserved for accounts with the `ADMIN` role. Role assignment is not exposed through the application; a trusted database operator can promote a verified account, for example:
+
+```sql
+UPDATE app_users SET role = 'ADMIN' WHERE email = LOWER('<verified-account-email>');
+```
+
+The backend reads the role from PostgreSQL for each authenticated request, so role changes do not depend on client-controlled data or stale JWT role claims.
+
+## Run the application
+
+Backend, from the `backend` directory:
+
+```powershell
+mvn spring-boot:run
+```
+
+Health endpoint: `http://localhost:8080/api/health`
+
+Frontend, in a second terminal from the `frontend` directory:
+
+```powershell
+npm install
+npm run dev
+```
+
+Open the Vite URL (normally `http://127.0.0.1:5173`). To use a different backend, set `VITE_API_URL` in `frontend/.env`, for example `VITE_API_URL=http://localhost:8080/api`.
+
+## API summary
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| GET | `/api/health` | API process health |
+| POST | `/api/auth/register` | Register a user |
+| POST | `/api/auth/login` | Authenticate and issue a JWT |
+| GET | `/api/auth/me` | Retrieve the authenticated profile |
+| PUT | `/api/auth/profile` | Update the authenticated user's name |
+| POST | `/api/auth/password` | Verify current password and set a new password |
+| GET | `/api/dashboard/overview` | Account-scoped metrics; accepts `demo`, `from` and `to` |
+| GET, POST | `/api/orders` | List or create account-owned orders |
+| GET | `/api/orders/{id}` | Retrieve one order owned by the authenticated user; accepts `demo` |
+| GET, POST | `/api/categories` | List or create categories for the authenticated account |
+| PUT, DELETE | `/api/categories/{id}` | Rename or delete an account-owned category |
+| GET | `/api/customers` | Account-scoped customer summary |
+| GET, POST, PUT, DELETE | `/api/products` | Account-scoped product management |
+| POST, DELETE | `/api/demo-data` | Load or remove only the authenticated user's demo records |
+| GET | `/api/live/events` | Authenticated account-scoped SSE stream |
+
+Only registration, login and health are public. Other endpoints require a valid Bearer JWT. Authenticated `USER` and `ADMIN` accounts can read categories; only `ADMIN` accounts can create, rename or delete them. The browser persists the token in local storage to preserve the existing stateless bearer architecture; it is not shown in the UI, and unauthorized/expired sessions are cleared and returned to login. Use HTTPS in production.
+
+Dashboard totals, order history, products and customer summaries are queried from PostgreSQL and scoped to the logged-in user. `demo=true` selects only demo records; `demo=false` selects real records. The order list and order-details endpoints default to demo records, matching the initial UI view; pass `demo=false` to retrieve real orders. Demo orders/products carry a `demo_data` marker, are labelled in the UI and can be reset independently. The date range applies to dashboard aggregates. Customer details are summarized from order names; customer email/address and a separate customer profile are not collected.
+
+Categories are stored per account and are backfilled from existing product and order records. Product and order creation requires a category owned by the authenticated account. Renaming a category updates its account's product and order records so revenue remains associated with the renamed category; deletion is rejected while products or historical orders still reference it.
+
+CSV import, payment processing, shipping integrations and password reset are not implemented. Category role assignment is managed outside the application by a trusted database operator. Logout clears the browser's JWT; stateless tokens are not revoked server-side.
+
+## Checks
+
+```powershell
+# frontend
+npm run build
+
+# backend
+mvn test
+```

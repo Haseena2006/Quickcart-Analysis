@@ -1,0 +1,257 @@
+package com.quickcart;
+
+import io.jsonwebtoken.Jwts;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.*;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
+import org.springframework.security.crypto.password.PasswordEncoder;
+
+import javax.crypto.SecretKey;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.security.Principal;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.stream.Collectors;
+
+@RestController
+public class ApiController {
+    private final UserRepository users;
+    private final OrderRepository orders;
+    private final ProductRepository products;
+    private final CategoryRepository categories;
+    private final JdbcTemplate jdbcTemplate;
+    private final PasswordEncoder encoder;
+    private final SecretKey key;
+    private final long expiry;
+    private final Map<Long, CopyOnWriteArrayList<SseEmitter>> clients = new ConcurrentHashMap<>();
+
+    public ApiController(UserRepository users, OrderRepository orders, ProductRepository products,
+                         CategoryRepository categories, JdbcTemplate jdbcTemplate,
+                         PasswordEncoder encoder, SecretKey key, @Value("${app.jwt.expiration-ms}") long expiry) {
+        this.users = users;
+        this.orders = orders;
+        this.products = products;
+        this.categories = categories;
+        this.jdbcTemplate = jdbcTemplate;
+        this.encoder = encoder;
+        this.key = key;
+        this.expiry = expiry;
+    }
+
+    public record Register(@NotBlank @Size(min = 2, max = 80) String name,
+                           @NotBlank @Email @Size(max = 254) String email,
+                           @NotBlank @Size(min = 8, max = 72) String password) {}
+    public record Login(@NotBlank @Email String email, @NotBlank String password) {}
+    public record ProfileUpdate(@NotBlank @Size(min = 2, max = 80) String name) {}
+    public record PasswordUpdate(@NotBlank String currentPassword,
+                                 @NotBlank @Size(min = 8, max = 72) String newPassword) {}
+    public record NewOrder(@NotBlank @Size(max = 120) String customerName,
+                           @NotBlank @Size(max = 80) String category,
+                           @NotNull @DecimalMin("1.00") BigDecimal amount) {}
+
+    @GetMapping("/api/health")
+    public Map<String, String> health() {
+        jdbcTemplate.queryForObject("SELECT 1", Integer.class);
+        return Map.of("status", "UP", "database", "UP", "service", "QuickCart API");
+    }
+
+    @PostMapping("/api/auth/register")
+    @ResponseStatus(HttpStatus.CREATED)
+    public Map<String, Object> register(@Valid @RequestBody Register request) {
+        String email = request.email().trim().toLowerCase(Locale.ROOT);
+        if (users.existsByEmail(email)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Email already registered");
+        }
+        UserEntity user = users.save(new UserEntity(request.name().trim(), email, encoder.encode(request.password())));
+        List.of("Electronics", "Fashion", "Home & Living", "Beauty", "Grocery", "Sports", "Other")
+                .forEach(name -> categories.save(new CategoryEntity(name, user)));
+        return authResponse(user);
+    }
+
+    @PostMapping("/api/auth/login")
+    public Map<String, Object> login(@Valid @RequestBody Login request) {
+        UserEntity user = users.findByEmail(request.email().trim().toLowerCase(Locale.ROOT))
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Invalid email or password"));
+        if (!encoder.matches(request.password(), user.getPassword())) {
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Invalid email or password");
+        }
+        return authResponse(user);
+    }
+
+    @GetMapping("/api/auth/me")
+    public Map<String, Object> currentProfile(Principal principal) {
+        return userView(currentUser(principal));
+    }
+
+    @PutMapping("/api/auth/profile")
+    public Map<String, Object> updateProfile(@Valid @RequestBody ProfileUpdate request, Principal principal) {
+        UserEntity user = currentUser(principal);
+        user.updateName(request.name().trim());
+        return userView(users.save(user));
+    }
+
+    @PostMapping("/api/auth/password")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void changePassword(@Valid @RequestBody PasswordUpdate request, Principal principal) {
+        UserEntity user = currentUser(principal);
+        if (!encoder.matches(request.currentPassword(), user.getPassword())) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Current password is incorrect");
+        }
+        user.updatePassword(encoder.encode(request.newPassword()));
+        users.save(user);
+    }
+
+    @GetMapping("/api/dashboard/overview")
+    public Map<String, Object> overview(@RequestParam(defaultValue = "false") boolean demo,
+                                        @RequestParam(required = false) LocalDate from,
+                                        @RequestParam(required = false) LocalDate to,
+                                        Principal principal) {
+        if (from != null && to != null && from.isAfter(to)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "'from' must be on or before 'to'");
+        }
+        UserEntity owner = currentUser(principal);
+        List<OrderEntity> all = orders.findAllByOwnerAndDemoDataOrderByCreatedAtDesc(owner, demo);
+        LocalDateTime start = from == null ? null : from.atStartOfDay();
+        LocalDateTime end = to == null ? null : to.plusDays(1).atStartOfDay();
+        List<OrderEntity> selected = all.stream()
+                .filter(order -> start == null || !order.getCreatedAt().isBefore(start))
+                .filter(order -> end == null || order.getCreatedAt().isBefore(end))
+                .toList();
+        BigDecimal revenue = selected.stream().map(OrderEntity::getAmount).reduce(BigDecimal.ZERO, BigDecimal::add);
+        Map<String, BigDecimal> categories = selected.stream().collect(Collectors.groupingBy(
+                OrderEntity::getCategory,
+                Collectors.mapping(OrderEntity::getAmount, Collectors.reducing(BigDecimal.ZERO, BigDecimal::add))));
+        Map<LocalDate, BigDecimal> days = selected.stream().collect(Collectors.groupingBy(
+                order -> order.getCreatedAt().toLocalDate(), TreeMap::new,
+                Collectors.mapping(OrderEntity::getAmount, Collectors.reducing(BigDecimal.ZERO, BigDecimal::add))));
+        long productCount = products.countByOwnerAndDemoData(owner, demo);
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("totalOrders", selected.size());
+        response.put("totalRevenue", revenue);
+        response.put("averageOrderValue", selected.isEmpty() ? BigDecimal.ZERO
+                : revenue.divide(BigDecimal.valueOf(selected.size()), 2, RoundingMode.HALF_UP));
+        response.put("totalCustomers", selected.stream().map(OrderEntity::getCustomerName).distinct().count());
+        response.put("totalProducts", productCount);
+        response.put("demoData", demo);
+        response.put("hasDemoData", orders.countByOwnerAndDemoData(owner, true) > 0
+                || products.countByOwnerAndDemoData(owner, true) > 0);
+        response.put("categoryRevenue", categories.entrySet().stream()
+                .map(entry -> Map.of("category", entry.getKey(), "revenue", entry.getValue())).toList());
+        response.put("dailyRevenue", days.entrySet().stream()
+                .map(entry -> Map.of("date", entry.getKey().toString(), "revenue", entry.getValue())).toList());
+        response.put("recentOrders", selected.stream().limit(10).map(this::orderView).toList());
+        return response;
+    }
+
+    @GetMapping("/api/orders")
+    public List<Map<String, Object>> listOrders(@RequestParam(defaultValue = "true") boolean demo,
+                                                Principal principal) {
+        return orders.findAllByOwnerAndDemoDataOrderByCreatedAtDesc(currentUser(principal), demo)
+                .stream().limit(100).map(this::orderView).toList();
+    }
+
+    @GetMapping("/api/orders/{id}")
+    public Map<String, Object> orderDetails(@PathVariable Long id,
+                                            @RequestParam(defaultValue = "true") boolean demo,
+                                            Principal principal) {
+        return orders.findByIdAndOwnerAndDemoData(id, currentUser(principal), demo)
+                .map(this::orderView)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Order not found"));
+    }
+
+    @GetMapping("/api/customers")
+    public List<Map<String, Object>> customers(@RequestParam(defaultValue = "false") boolean demo,
+                                               Principal principal) {
+        Map<String, List<OrderEntity>> byName = orders.findAllByOwnerAndDemoDataOrderByCreatedAtDesc(currentUser(principal), demo)
+                .stream().collect(Collectors.groupingBy(OrderEntity::getCustomerName));
+        return byName.entrySet().stream().map(entry -> {
+            List<OrderEntity> customerOrders = entry.getValue();
+            BigDecimal spent = customerOrders.stream().map(OrderEntity::getAmount).reduce(BigDecimal.ZERO, BigDecimal::add);
+            LocalDateTime lastOrder = customerOrders.stream().map(OrderEntity::getCreatedAt).max(LocalDateTime::compareTo).orElseThrow();
+            return Map.<String, Object>of("name", entry.getKey(), "orders", customerOrders.size(),
+                    "spent", spent, "last", lastOrder.toString());
+        }).sorted(Comparator.comparing(row -> (BigDecimal) row.get("spent"), Comparator.reverseOrder())).toList();
+    }
+
+    @PostMapping("/api/orders")
+    @ResponseStatus(HttpStatus.CREATED)
+    public Map<String, Object> create(@Valid @RequestBody NewOrder request, Principal principal) {
+        UserEntity owner = currentUser(principal);
+        String category = categories.findByOwnerAndNameIgnoreCase(owner, request.category().trim())
+                .map(CategoryEntity::getName)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                        "Select a category belonging to this account"));
+        OrderEntity saved = orders.save(new OrderEntity(request.customerName().trim(), category,
+                request.amount(), owner, false));
+        notifyOrderCreated(owner.getId());
+        return orderView(saved);
+    }
+
+    @GetMapping("/api/live/events")
+    public SseEmitter live(Principal principal) {
+        UserEntity owner = currentUser(principal);
+        SseEmitter emitter = new SseEmitter(expiry);
+        CopyOnWriteArrayList<SseEmitter> ownerClients = clients.computeIfAbsent(owner.getId(), ignored -> new CopyOnWriteArrayList<>());
+        ownerClients.add(emitter);
+        Runnable remove = () -> {
+            ownerClients.remove(emitter);
+            if (ownerClients.isEmpty()) clients.remove(owner.getId(), ownerClients);
+        };
+        emitter.onCompletion(remove);
+        emitter.onTimeout(remove);
+        emitter.onError(error -> remove.run());
+        try {
+            emitter.send(SseEmitter.event().name("connected").data("connected"));
+        } catch (Exception exception) {
+            remove.run();
+        }
+        return emitter;
+    }
+
+    private void notifyOrderCreated(Long ownerId) {
+        List<SseEmitter> ownerClients = clients.getOrDefault(ownerId, new CopyOnWriteArrayList<>());
+        for (SseEmitter emitter : ownerClients) {
+            try {
+                emitter.send(SseEmitter.event().name("order-created").data("refresh"));
+            } catch (Exception exception) {
+                ownerClients.remove(emitter);
+            }
+        }
+    }
+
+    private UserEntity currentUser(Principal principal) {
+        return users.findByEmail(principal.getName())
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Account no longer exists"));
+    }
+
+    private Map<String, Object> authResponse(UserEntity user) {
+        String token = Jwts.builder().subject(user.getEmail()).issuedAt(new Date())
+                .expiration(new Date(System.currentTimeMillis() + expiry)).signWith(key).compact();
+        return Map.of("token", token, "user", userView(user));
+    }
+
+    private Map<String, Object> userView(UserEntity user) {
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("id", user.getId());
+        response.put("name", user.getName());
+        response.put("email", user.getEmail());
+        response.put("role", user.getRole().name());
+        response.put("createdAt", user.getCreatedAt() == null ? null : user.getCreatedAt().toString());
+        return response;
+    }
+
+    private Map<String, Object> orderView(OrderEntity order) {
+        return Map.of("id", order.getId(), "customerName", order.getCustomerName(),
+                "category", order.getCategory(), "amount", order.getAmount(), "status", order.getStatus(),
+                "createdAt", order.getCreatedAt().toString(), "demoData", order.isDemoData());
+    }
+}
