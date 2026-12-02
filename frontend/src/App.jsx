@@ -8,7 +8,7 @@ import {
   ChevronDown, ChevronLeft, ChevronRight, Download, Eye, EyeOff, FileText,
   KeyRound, LayoutDashboard, LogOut, Menu, Package, Pencil, Plus, RefreshCw,
   Search, Settings, ShieldCheck, ShoppingBag, Sparkles, Tag, Trash2,
-  TrendingUp, UserCircle, Users, X
+  TrendingUp, Upload, UserCircle, Users, X
 } from 'lucide-react';
 import api, { connectLiveEvents } from './api';
 
@@ -67,6 +67,11 @@ export default function App() {
   const [orderDetailState, setOrderDetailState] = useState('idle');
   const [orderDetailError, setOrderDetailError] = useState('');
   const [returnPage, setReturnPage] = useState('Orders');
+  const [importType, setImportType] = useState('');
+  const [importFile, setImportFile] = useState(null);
+  const [importPreview, setImportPreview] = useState(null);
+  const [importBusy, setImportBusy] = useState(false);
+  const [importError, setImportError] = useState('');
 
   const notify = useCallback(message => {
     setToast(message);
@@ -109,9 +114,11 @@ export default function App() {
       setProducts(Array.isArray(productResponse.data) ? productResponse.data : []);
       setCustomers(Array.isArray(customerResponse.data) ? customerResponse.data : []);
       setCategories(Array.isArray(categoryResponse.data) ? categoryResponse.data : []);
+      return true;
     } catch (error) {
       if (error.response?.status === 401) logout();
       else if (!silent) notify(error.response?.data?.message || 'Could not load workspace data');
+      return false;
     } finally {
       if (!silent) setLoading(false);
     }
@@ -372,6 +379,104 @@ export default function App() {
     setMobileNav(false);
   }
 
+  function openImport(type) {
+    setImportType(type);
+    setImportFile(null);
+    setImportPreview(null);
+    setImportError('');
+    setModal('import');
+  }
+
+  function downloadBlob(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = filename;
+    anchor.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  async function downloadImportTemplate() {
+    try {
+      const response = await api.get(`/imports/templates/${importType}`, { responseType: 'blob' });
+      downloadBlob(response.data, `quickcart-${importType}-template.csv`);
+    } catch (error) {
+      notify(error.response?.data?.message || 'CSV template could not be downloaded');
+    }
+  }
+
+  async function previewImport(event) {
+    event.preventDefault();
+    if (!importFile) {
+      setImportError('Choose a CSV file to preview');
+      return;
+    }
+    setImportBusy(true);
+    setImportError('');
+    try {
+      const body = new FormData();
+      body.append('file', importFile);
+      const response = await api.post(`/imports/${importType}/preview`, body, { timeout: 120000 });
+      setImportPreview(response.data);
+    } catch (error) {
+      setImportPreview(null);
+      setImportError(error.response?.data?.message || 'CSV could not be validated');
+    } finally {
+      setImportBusy(false);
+    }
+  }
+
+  async function commitImport(event) {
+    event.preventDefault();
+    if (!importFile || !importPreview?.canImport) return;
+    setImportBusy(true);
+    setImportError('');
+    try {
+      const body = new FormData();
+      body.append('file', importFile);
+      const response = await api.post(`/imports/${importType}`, body, { timeout: 120000 });
+      setModal('');
+      setImportFile(null);
+      setImportPreview(null);
+      if (demoMode) setDemoMode(false);
+      const refreshed = demoMode || await refresh(true);
+      notify(refreshed
+        ? `${response.data.importedCount} ${importType} imported successfully`
+        : `${response.data.importedCount} ${importType} imported, but the workspace could not be refreshed`);
+    } catch (error) {
+      if (error.response?.status === 422 && error.response.data?.rows) {
+        setImportPreview(error.response.data);
+        setImportError('The CSV or account data changed after preview. Review the updated validation results.');
+      } else {
+        setImportError(error.response?.data?.message || 'Import could not be completed');
+      }
+    } finally {
+      setImportBusy(false);
+    }
+  }
+
+  function downloadImportErrors() {
+    if (!importPreview) return;
+    const invalidRows = importPreview.rows.filter(row => row.errors.length > 0);
+    const valueHeaders = [...new Set(invalidRows.flatMap(row => Object.keys(row.values)))];
+    const headers = [...valueHeaders, 'errors'];
+    const cell = value => {
+      let text = String(value ?? '');
+      if (/^[\t\r ]*[=+\-@]/.test(text)) text = `'${text}`;
+      return `"${text.replaceAll('"', '""')}"`;
+    };
+    const csv = [
+      ['line', ...headers].map(cell).join(','),
+      ...invalidRows.map(row => [
+        row.line,
+        ...valueHeaders.map(key => row.values[key] || ''),
+        row.errors.join('; ')
+      ].map(cell).join(','))
+    ].join('\r\n');
+    downloadBlob(new Blob([csv], { type: 'text/csv;charset=utf-8' }),
+      `quickcart-${importType}-import-errors.csv`);
+  }
+
   if (token && !authReady) return <div className="loading-state"><span className="spinner" /> Verifying your session…</div>;
   if (!token) {
     return <AuthPage
@@ -480,11 +585,12 @@ export default function App() {
                       <div className="onboarding-copy">
                         <h2>Welcome to QuickCart Intelligence</h2>
                         <p>Your analytics dashboard is ready. Start by adding your first order or importing your sales data.</p>
-                        <small>CSV import is not enabled in this workspace yet. Demo data is available to explore the dashboard.</small>
+                        <small>Import product, category and order CSV files from Reports. Imported records are kept separate from demo data.</small>
                       </div>
                       <div className="onboarding-actions">
                         <button className="button primary" onClick={() => setModal('order')}><Plus size={15} /> Create first order</button>
                         <button className="button secondary" onClick={() => { setPage('Products'); setModal('product'); }}><Package size={15} /> Add product</button>
+                        <button className="button secondary" onClick={() => setPage('Reports')}><Upload size={15} /> Import CSV</button>
                         <button className="text-button" onClick={loadDemo}>View demo data <ChevronRight size={14} /></button>
                       </div>
                     </section>
@@ -597,7 +703,28 @@ export default function App() {
                 </div>
               )}
 
-              {page === 'Reports' && <section className="panel full-panel"><PanelTitle title="Business reports" desc="Export data from the currently selected workspace view." /><div className="report-grid"><ReportCard icon={ShoppingBag} title="Orders report" desc="Order ID, customer, category, amount and status." onClick={() => exportCsv(orders, 'quickcart-orders-report.csv')} /><ReportCard icon={Package} title="Product inventory" desc="Catalogue, SKU, price and stock levels." onClick={() => exportCsv(products, 'quickcart-inventory-report.csv')} /><ReportCard icon={Users} title="Customer summary" desc="Order count, spend and latest order date." onClick={() => exportCsv(customers, 'quickcart-customer-report.csv')} /><ReportCard icon={BarChart3} title="Category revenue" desc="Revenue grouped by order category." onClick={() => exportCsv(categoryData, 'quickcart-category-report.csv')} /></div></section>}
+              {page === 'Reports' && <>
+                <section className="panel full-panel">
+                  <PanelTitle title="Business reports" desc="Export data from the currently selected workspace view." />
+                  <div className="report-grid">
+                    <ReportCard icon={ShoppingBag} title="Orders report" desc="Order ID, customer, category, amount and status." onClick={() => exportCsv(orders, 'quickcart-orders-report.csv')} />
+                    <ReportCard icon={Package} title="Product inventory" desc="Catalogue, SKU, price and stock levels." onClick={() => exportCsv(products, 'quickcart-inventory-report.csv')} />
+                    <ReportCard icon={Users} title="Customer summary" desc="Order count, spend and latest order date." onClick={() => exportCsv(customers, 'quickcart-customer-report.csv')} />
+                    <ReportCard icon={BarChart3} title="Category revenue" desc="Revenue grouped by order category." onClick={() => exportCsv(categoryData, 'quickcart-category-report.csv')} />
+                  </div>
+                </section>
+                <section className="panel full-panel import-panel">
+                  <PanelTitle title="Bulk import" desc="Preview and validate CSV files before importing account-owned records." />
+                  <p className="import-note">Imports always create real records; demo data is unchanged. Each file is imported atomically—any validation error prevents all rows from being saved.</p>
+                  <div className="report-grid">
+                    <ImportCard icon={Package} title="Products" desc="Product name, optional SKU, category, price and stock." onClick={() => openImport('products')} />
+                    {isAdmin
+                      ? <ImportCard icon={Tag} title="Categories" desc="Create account-owned categories for products and orders." onClick={() => openImport('categories')} />
+                      : <ImportCard icon={Tag} title="Categories" desc="Category imports require an administrator account." disabled />}
+                    <ImportCard icon={ShoppingBag} title="Orders" desc="Customer name, existing category and order amount." onClick={() => openImport('orders')} />
+                  </div>
+                </section>
+              </>}
 
               {(page === 'Account' || page === 'Settings') && (
                 <section className="panel settings-panel">
@@ -631,13 +758,36 @@ export default function App() {
         </div>
       </main>
 
-      {modal && <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setModal(''); }}>
-        <form className="dialog" onSubmit={modal === 'order' ? createOrder : modal === 'category' ? saveCategory : saveProduct}>
+      {modal && <div className="modal-backdrop" onMouseDown={event => { if (!importBusy && event.target === event.currentTarget) setModal(''); }}>
+        <form className={`dialog ${modal === 'import' ? 'import-dialog' : ''}`} onSubmit={modal === 'import' ? (importPreview?.canImport ? commitImport : previewImport) : modal === 'order' ? createOrder : modal === 'category' ? saveCategory : saveProduct}>
           <div className="dialog-head">
-            <div><div className="eyebrow">WORKSPACE MANAGEMENT</div><h2>{modal === 'order' ? 'Create new order' : modal === 'category' ? (categoryEditing ? 'Edit category' : 'Add a category') : editing ? 'Edit product' : 'Add a product'}</h2></div>
-            <button type="button" className="icon-button" onClick={() => setModal('')} aria-label="Close dialog"><X size={19} /></button>
+            <div><div className="eyebrow">{modal === 'import' ? 'SAFE CSV IMPORT' : 'WORKSPACE MANAGEMENT'}</div><h2>{modal === 'import' ? `Import ${importType}` : modal === 'order' ? 'Create new order' : modal === 'category' ? (categoryEditing ? 'Edit category' : 'Add a category') : editing ? 'Edit product' : 'Add a product'}</h2></div>
+            <button type="button" className="icon-button" onClick={() => setModal('')} disabled={modal === 'import' && importBusy} aria-label="Close dialog"><X size={19} /></button>
           </div>
-          {modal === 'order' ? <>
+          {modal === 'import' ? <>
+            <p className="import-note">Download the template, fill in your records, then preview the CSV. Existing account categories are required for products and orders.</p>
+            <button type="button" className="button secondary" onClick={downloadImportTemplate} disabled={importBusy}><Download size={15} /> Download {importType} template</button>
+            <label>CSV file<input type="file" accept=".csv,text/csv" required disabled={importBusy} onChange={event => {
+              setImportFile(event.target.files?.[0] || null);
+              setImportPreview(null);
+              setImportError('');
+            }} /></label>
+            {importError && <div className="form-error" role="alert"><AlertCircle size={16} />{importError}</div>}
+            {importPreview && <div className="import-preview" role="status">
+              <div className="import-summary"><strong>{importPreview.validRows} valid</strong><span>{importPreview.invalidRows} invalid</span><span>{importPreview.totalRows} total rows</span></div>
+              {importPreview.errors.map(error => <p className="import-file-error" key={error}>{error}</p>)}
+              {importPreview.invalidRows > 0 && <>
+                <button type="button" className="text-button" onClick={downloadImportErrors}><Download size={14} /> Download error report</button>
+                <div className="import-error-list">
+                  {importPreview.rows.filter(row => row.errors.length > 0).slice(0, 20).map(row => (
+                    <div className="import-error-row" key={row.line}><strong>Line {row.line}</strong><span>{row.errors.join('; ')}</span></div>
+                  ))}
+                  {importPreview.invalidRows > 20 && <small>Showing 20 of {importPreview.invalidRows} invalid rows. Download the report for all errors.</small>}
+                </div>
+              </>}
+              {importPreview.canImport && <p className="import-ready">All rows are valid. Importing will save all {importPreview.validRows} records in one transaction.</p>}
+            </div>}
+          </> : modal === 'order' ? <>
             <label>Customer name<input value={orderForm.customerName} onChange={event => setOrderForm({ ...orderForm, customerName: event.target.value })} placeholder="Enter customer name" required minLength="2" /></label>
             <label>Category<select value={orderForm.category} onChange={event => setOrderForm({ ...orderForm, category: event.target.value })} required>
               <option value="" disabled>Select a category</option>{categories.map(category => <option key={category.id} value={category.name}>{category.name}</option>)}
@@ -659,8 +809,8 @@ export default function App() {
             </div>
           </>}
           <div className="dialog-actions">
-            <button type="button" className="button secondary" onClick={() => setModal('')}>Cancel</button>
-            <button className="button primary">{modal === 'order' ? 'Create order' : modal === 'category' ? (categoryEditing ? 'Save changes' : 'Add category') : editing ? 'Save changes' : 'Add product'}</button>
+            <button type="button" className="button secondary" onClick={() => setModal('')} disabled={modal === 'import' && importBusy}>Cancel</button>
+            <button className="button primary" disabled={modal === 'import' && (importBusy || (importPreview && !importPreview.canImport))}>{modal === 'import' ? (importBusy ? 'Please wait…' : importPreview?.canImport ? `Import ${importPreview.validRows} records` : 'Preview CSV') : modal === 'order' ? 'Create order' : modal === 'category' ? (categoryEditing ? 'Save changes' : 'Add category') : editing ? 'Save changes' : 'Add product'}</button>
           </div>
         </form>
       </div>}
@@ -690,7 +840,7 @@ function pageDescription(page, emptyWorkspace) {
     Customers: 'Understand the people buying from your store.',
     Analytics: 'Explore revenue and category performance.',
     Categories: 'See how sales are distributed across categories.',
-    Reports: 'Export useful business data from your workspace.',
+    Reports: 'Export reports or import products, categories and orders from CSV.',
     Settings: 'Manage account and workspace preferences.',
     Account: 'Manage your authenticated profile and security.',
     Notifications: 'Stay up to date with store activity.'
@@ -787,4 +937,15 @@ function CustomerTable({ customers }) {
 
 function ReportCard({ icon: Icon, title, desc, onClick }) {
   return <div className="report-card"><div className="report-icon"><Icon size={18} /></div><h3>{title}</h3><p>{desc}</p><button className="button secondary" onClick={onClick}><Download size={15} /> Export CSV</button></div>;
+}
+
+function ImportCard({ icon: Icon, title, desc, onClick, disabled = false }) {
+  return <div className={`report-card import-card ${disabled ? 'disabled' : ''}`}>
+    <div className="report-icon"><Icon size={18} /></div>
+    <h3>{title}</h3>
+    <p>{desc}</p>
+    <button className="button secondary" onClick={onClick} disabled={disabled}>
+      <Upload size={15} /> {disabled ? 'Admin access required' : 'Import CSV'}
+    </button>
+  </div>;
 }

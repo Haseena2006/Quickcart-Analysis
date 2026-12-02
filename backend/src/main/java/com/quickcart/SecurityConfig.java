@@ -148,7 +148,9 @@ public class SecurityConfig {
                         .requestMatchers(
                                 HttpMethod.POST,
                                 "/api/categories",
-                                "/api/categories/**"
+                                "/api/categories/**",
+                                "/api/imports/categories",
+                                "/api/imports/categories/**"
                         ).hasRole("ADMIN")
 
                         .requestMatchers(

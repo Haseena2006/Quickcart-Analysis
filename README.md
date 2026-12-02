@@ -84,6 +84,9 @@ Open the Vite URL (normally `http://127.0.0.1:5173`). To use a different backend
 | PUT, DELETE | `/api/categories/{id}` | Rename or delete an account-owned category |
 | GET | `/api/customers` | Account-scoped customer summary |
 | GET, POST, PUT, DELETE | `/api/products` | Account-scoped product management |
+| GET | `/api/imports/templates/{type}` | Download a products, categories or orders CSV template |
+| POST | `/api/imports/{type}/preview` | Validate a CSV and report row-level errors without saving |
+| POST | `/api/imports/{type}` | Atomically import a previously validated CSV |
 | POST, DELETE | `/api/demo-data` | Load or remove only the authenticated user's demo records |
 | GET | `/api/live/events` | Authenticated account-scoped SSE stream |
 
@@ -91,9 +94,9 @@ Only registration, login and health are public. Other endpoints require a valid 
 
 Dashboard totals, order history, products and customer summaries are queried from PostgreSQL and scoped to the logged-in user. `demo=true` selects only demo records; `demo=false` selects real records. The order list and order-details endpoints default to demo records, matching the initial UI view; pass `demo=false` to retrieve real orders. Demo orders/products carry a `demo_data` marker, are labelled in the UI and can be reset independently. The date range applies to dashboard aggregates. Customer details are summarized from order names; customer email/address and a separate customer profile are not collected.
 
-Categories are stored per account and are backfilled from existing product and order records. Product and order creation requires a category owned by the authenticated account. Renaming a category updates its account's product and order records so revenue remains associated with the renamed category; deletion is rejected while products or historical orders still reference it.
+Categories are stored per account and are backfilled from existing product and order records. Product and order creation requires a category owned by the authenticated account. Renaming a category updates its account's product and order records so revenue remains associated with the renamed category; deletion is rejected while products or historical orders still reference it. Bulk category imports follow the same ADMIN-only write policy as category creation.
 
-CSV import, payment processing, shipping integrations and password reset are not implemented. Category role assignment is managed outside the application by a trusted database operator. Logout clears the browser's JWT; stateless tokens are not revoked server-side.
+Bulk imports are available from Reports. Templates use the existing Product, Category and Order fields; product and order category values must already exist for the authenticated account. Product SKUs and category names are checked against that account and the uploaded file. Orders have no stable external identifier, so duplicate detection flags exact duplicates within a single uploaded file only. Imports accept up to 10,000 rows and 5 MB, validate every row before writing, and save all rows in one transaction or none. Invalid rows can be downloaded as an error report. Imports create real records and do not alter demo data; imported orders use the existing `COMPLETED` default status. No schema migration is required. Payment processing, shipping integrations and password reset are not implemented. Category role assignment is managed outside the application by a trusted database operator. Logout clears the browser's JWT; stateless tokens are not revoked server-side.
 
 ## Checks
 

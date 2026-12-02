@@ -1,0 +1,129 @@
+package com.quickcart;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.InjectMocks;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.mock.web.MockMultipartFile;
+
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+@ExtendWith(MockitoExtension.class)
+class BulkImportServiceTest {
+    @Mock private ProductRepository products;
+    @Mock private CategoryRepository categories;
+    @Mock private OrderRepository orders;
+    @InjectMocks private BulkImportService imports;
+
+    private final UserEntity owner = new UserEntity("Store owner", "owner@example.com", "password");
+
+    @Test
+    void productPreviewReportsExistingAndInFileDuplicateSkus() {
+        when(categories.findAllByOwnerOrderByNameAsc(owner))
+                .thenReturn(List.of(new CategoryEntity("Electronics", owner)));
+        when(products.findAllByOwnerAndDemoDataOrderByIdDesc(owner, false)).thenReturn(List.of());
+        when(products.findAllByOwnerAndDemoDataOrderByIdDesc(owner, true)).thenReturn(List.of());
+        var file = csv("name,sku,category,price,stock\n"
+                + "Headphones,A-1,Electronics,99.99,2\n"
+                + "Adapter,A-1,Electronics,5.00,1\n");
+
+        var preview = imports.preview(BulkImportService.ImportType.PRODUCTS, file, owner);
+
+        assertEquals(1, preview.validRows());
+        assertEquals(1, preview.invalidRows());
+        assertTrue(preview.rows().get(1).errors().contains("SKU is duplicated in this file"));
+    }
+
+    @Test
+    void productPreviewChecksSkusUsedByExistingDemoProducts() {
+        when(categories.findAllByOwnerOrderByNameAsc(owner))
+                .thenReturn(List.of(new CategoryEntity("Electronics", owner)));
+        when(products.findAllByOwnerAndDemoDataOrderByIdDesc(owner, false)).thenReturn(List.of());
+        when(products.findAllByOwnerAndDemoDataOrderByIdDesc(owner, true)).thenReturn(List.of(
+                new ProductEntity("Sample", "SKU-1", "Electronics", new java.math.BigDecimal("1.00"), 1, owner, true)));
+
+        var preview = imports.preview(BulkImportService.ImportType.PRODUCTS, csv(
+                "name,sku,category,price,stock\nProduct,sku-1,Electronics,2.00,1\n"), owner);
+
+        assertEquals(1, preview.invalidRows());
+        assertTrue(preview.rows().get(0).errors().contains("SKU already exists"));
+    }
+
+    @Test
+    void orderPreviewFlagsOnlyDuplicateRowsInTheUploadedFile() {
+        when(categories.findAllByOwnerOrderByNameAsc(owner))
+                .thenReturn(List.of(new CategoryEntity("Electronics", owner)));
+        var file = csv("customerName,category,amount\n"
+                + "Alex,Electronics,25.00\n"
+                + "Alex,Electronics,25.00\n"
+                + "Alex,Electronics,30.00\n");
+
+        var preview = imports.preview(BulkImportService.ImportType.ORDERS, file, owner);
+
+        assertEquals(2, preview.validRows());
+        assertEquals(1, preview.invalidRows());
+        assertTrue(preview.rows().get(1).errors().contains("Order is duplicated in this file"));
+    }
+
+    @Test
+    void importDoesNotSaveAnyRowsWhenOneRowIsInvalid() {
+        when(categories.findAllByOwnerOrderByNameAsc(owner))
+                .thenReturn(List.of(new CategoryEntity("Electronics", owner)));
+        when(products.findAllByOwnerAndDemoDataOrderByIdDesc(owner, false)).thenReturn(List.of());
+        var file = csv("name,sku,category,price,stock\n"
+                + "Headphones,A-1,Electronics,99.99,2\n"
+                + "Adapter,A-1,Electronics,5.00,1\n");
+
+        assertThrows(BulkImportService.InvalidImportException.class,
+                () -> imports.importCsv(BulkImportService.ImportType.PRODUCTS, file, owner));
+
+        verify(products, never()).saveAll(anyList());
+    }
+
+    @Test
+    void previewRejectsCategoriesNotOwnedByTheAuthenticatedUser() {
+        when(categories.findAllByOwnerOrderByNameAsc(owner)).thenReturn(List.of());
+
+        var preview = imports.preview(BulkImportService.ImportType.ORDERS, csv(
+                "customerName,category,amount\nAlex,Private,25.00\n"), owner);
+
+        assertEquals(1, preview.invalidRows());
+        assertTrue(preview.rows().get(0).errors().contains("Category does not belong to this account"));
+    }
+
+    @Test
+    void invalidOrderPrecisionIsReportedInsteadOfFailingDuringDuplicateDetection() {
+        when(categories.findAllByOwnerOrderByNameAsc(owner))
+                .thenReturn(List.of(new CategoryEntity("Electronics", owner)));
+
+        var preview = imports.preview(BulkImportService.ImportType.ORDERS, csv(
+                "customerName,category,amount\nAlex,Electronics,25.001\n"), owner);
+
+        assertEquals(1, preview.invalidRows());
+        assertTrue(preview.rows().get(0).errors().stream().anyMatch(error -> error.contains("2 decimal places")));
+    }
+
+    @Test
+    void previewKeepsUnexpectedDataColumnsInTheErrorReport() {
+        when(categories.findAllByOwnerOrderByNameAsc(owner))
+                .thenReturn(List.of(new CategoryEntity("Electronics", owner)));
+
+        var preview = imports.preview(BulkImportService.ImportType.ORDERS, csv(
+                "customerName,category,amount\nAlex,Electronics,25.00,extra\n"), owner);
+
+        assertEquals("extra", preview.rows().get(0).values().get("extraColumn1"));
+    }
+
+    private MockMultipartFile csv(String content) {
+        return new MockMultipartFile("file", "records.csv", "text/csv", content.getBytes());
+    }
+}
