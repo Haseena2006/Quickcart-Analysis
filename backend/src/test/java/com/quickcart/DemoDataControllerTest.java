@@ -51,10 +51,11 @@ class DemoDataControllerTest {
                 .getAnnotation(Query.class);
         String sql = query.value().toUpperCase();
 
+        assertTrue(sql.contains("C.OWNER_ID = :OWNERID"));
         assertTrue(sql.contains("C.DEMO_DATA = TRUE"));
-        assertTrue(sql.contains("O.OWNER_ID = :OWNERID"));
         assertTrue(sql.contains("O.CUSTOMER_ID = C.ID"));
         assertTrue(sql.contains("O.DEMO_DATA = FALSE"));
+        assertFalse(sql.contains("O.OWNER_ID = :OWNERID"));
         assertFalse(sql.contains("DELETE FROM ORDERS"));
     }
 }

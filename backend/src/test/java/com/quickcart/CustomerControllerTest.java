@@ -130,6 +130,17 @@ class CustomerControllerTest {
     }
 
     @Test
+    void demoListingIsScopedToAuthenticatedOwner() {
+        UserEntity anotherOwner = new UserEntity("Another owner", "another@example.com", "password");
+        when(users.findByEmail(anotherOwner.getEmail())).thenReturn(Optional.of(anotherOwner));
+        when(customers.findAllByOwnerAndDemoDataOrderByNameAsc(anotherOwner, true)).thenReturn(List.of());
+
+        assertEquals(List.of(), controller.list(true, anotherOwner::getEmail));
+
+        verify(customers).findAllByOwnerAndDemoDataOrderByNameAsc(anotherOwner, true);
+    }
+
+    @Test
     void creatingCustomerDefaultsItToReal() {
         when(customers.existsByOwnerAndNameIgnoreCaseAndDemoData(owner, "New Buyer", false)).thenReturn(false);
         when(customers.save(any(CustomerEntity.class))).thenAnswer(invocation -> invocation.getArgument(0));

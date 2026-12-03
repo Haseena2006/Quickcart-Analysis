@@ -1,12 +1,14 @@
 package com.quickcart;
 
+import org.flywaydb.core.Flyway;
+import org.flywaydb.core.api.MigrationVersion;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
+import org.springframework.data.jpa.repository.Query;
 
-import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -18,6 +20,7 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class V6MigrationPostgresIntegrationTest {
@@ -25,7 +28,7 @@ class V6MigrationPostgresIntegrationTest {
     private static final String DISPOSABLE_ENV = "QUICKCART_V6_TEST_DATABASE_DISPOSABLE";
 
     @Test
-    void migrationPreservesRealRowsAndDeterministicallySeparatesDemoProfiles() throws Exception {
+    void v5BackfillAndV6KeepAmbiguousProfilesRealAndResetOnlySafeDemoProfiles() throws Exception {
         String databaseUrl = System.getenv(DATABASE_URL_ENV);
         Assumptions.assumeTrue(databaseUrl != null && !databaseUrl.isBlank(),
                 "Set " + DATABASE_URL_ENV + " to a disposable local PostgreSQL database to run this integration test");
@@ -35,210 +38,282 @@ class V6MigrationPostgresIntegrationTest {
                         "^jdbc:postgresql://(?:localhost|127\\.0\\.0\\.1)(?::\\d+)?/quickcart_v6_test(?:\\?.*)?$"),
                 "The migration test only accepts the dedicated local quickcart_v6_test database");
 
-        try (Connection connection = DriverManager.getConnection(databaseUrl)) {
-            connection.setAutoCommit(false);
-            try {
-                assertEquals("quickcart_v6_test", scalarString(connection, "SELECT current_database()"));
-                String schema = "v6_" + UUID.randomUUID().toString().replace("-", "");
-                execute(connection, "CREATE SCHEMA \"" + schema + "\"");
-                execute(connection, "SET search_path TO \"" + schema + "\"");
-                createV5SchemaAndFixtures(connection);
+        String schema = "v6_" + UUID.randomUUID().toString().replace("-", "");
+        boolean schemaCreated = false;
+        try {
+            createDisposableSchema(databaseUrl, schema);
+            schemaCreated = true;
 
-                assertEquals(0, scalarLong(connection, """
-                        SELECT count(*)
-                        FROM pg_constraint
-                        WHERE conindid = to_regclass('ux_customers_owner_name')
-                        """), "V5's index must not be constraint-owned before V6 drops it");
+            flyway(databaseUrl, schema, "2").migrate();
+            seedUsersOrdersAndProducts(databaseUrl, schema);
+            flyway(databaseUrl, schema, "4").migrate();
+            createPreV5Profiles(databaseUrl, schema);
 
-                Map<Long, Long> realOrderAssociations = realOrderAssociations(connection);
-                List<String> existingCustomerFields = existingCustomerFields(connection);
-                String existingProducts = tableContents(connection, "products");
-                String existingCategories = tableContents(connection, "categories");
+            flyway(databaseUrl, schema, "5").migrate();
+            assertEquals(1, scalarLong(databaseUrl, schema, """
+                    SELECT count(*)
+                    FROM orders
+                    WHERE id = 2 AND customer_id = 1 AND demo_data = TRUE
+                    """), "V5 must link the same-name demo order to the pre-existing manual profile");
 
-                executeMigration(connection);
+            Map<Long, Long> realOrderAssociations = realOrderAssociations(databaseUrl, schema);
+            List<String> existingCustomerFields = existingCustomerFields(databaseUrl, schema);
+            String existingProducts = tableContents(databaseUrl, schema, "products");
+            String existingCategories = tableContents(databaseUrl, schema, "categories");
 
-                assertTrue(scalarBoolean(connection, "SELECT to_regclass('ux_customers_owner_name') IS NULL"));
-                assertFalse(scalarBoolean(connection, "SELECT to_regclass('ux_customers_owner_name_demo') IS NULL"));
-                assertEquals(8, scalarLong(connection, "SELECT count(*) FROM customers"));
-                assertEquals(6, scalarLong(connection, "SELECT count(*) FROM orders"));
-                assertEquals(realOrderAssociations, realOrderAssociations(connection));
-                assertEquals(existingCustomerFields, existingCustomerFields(connection));
-                assertEquals(existingProducts, tableContents(connection, "products"));
-                assertEquals(existingCategories, tableContents(connection, "categories"));
+            assertEquals(0, scalarLong(databaseUrl, schema, """
+                    SELECT count(*)
+                    FROM pg_constraint
+                    WHERE conindid = to_regclass('ux_customers_owner_name')
+                    """), "V5's customer index must be standalone before V6 replaces it");
 
-                assertFalse(scalarBoolean(connection, "SELECT demo_data FROM customers WHERE id = 1"));
-                assertFalse(scalarBoolean(connection, "SELECT demo_data FROM customers WHERE id = 2"));
-                assertTrue(scalarBoolean(connection, "SELECT demo_data FROM customers WHERE id = 3"));
-                assertTrue(scalarBoolean(connection, "SELECT demo_data FROM customers WHERE id = 4"));
-                assertTrue(scalarBoolean(connection, "SELECT demo_data FROM customers WHERE id = 5"));
-                assertFalse(scalarBoolean(connection, "SELECT demo_data FROM customers WHERE id = 6"));
+            flyway(databaseUrl, schema, "6").migrate();
 
-                assertEquals(1, scalarLong(connection, """
-                        SELECT count(*) FROM customers
-                        WHERE owner_id = 1 AND demo_data = FALSE
-                          AND LOWER(BTRIM(name)) = 'aarav mehta'
-                        """));
-                assertEquals(1, scalarLong(connection, """
-                        SELECT count(*) FROM customers
-                        WHERE owner_id = 1 AND demo_data = TRUE
-                          AND LOWER(BTRIM(name)) = 'aarav mehta'
-                        """));
-                assertEquals(1, scalarLong(connection, """
-                        SELECT count(*) FROM customers
-                        WHERE owner_id = 1 AND demo_data = TRUE
-                          AND LOWER(BTRIM(name)) = 'mira rao'
-                        """), "The manual zero-order real profile must remain real beside its demo counterpart");
-                assertEquals(2, scalarLong(connection, """
-                        SELECT count(*) FROM customers
-                        WHERE owner_id = 1 AND demo_data = TRUE
-                          AND LOWER(BTRIM(name)) = 'diya shah'
-                        """), "Existing whitespace variants must not cause another demo profile to be inserted");
+            assertTrue(scalarBoolean(databaseUrl, schema,
+                    "SELECT to_regclass('ux_customers_owner_name') IS NULL"));
+            assertFalse(scalarBoolean(databaseUrl, schema,
+                    "SELECT to_regclass('ux_customers_owner_name_demo') IS NULL"));
+            assertEquals(8, scalarLong(databaseUrl, schema, "SELECT count(*) FROM customers"));
+            assertEquals(6, scalarLong(databaseUrl, schema, "SELECT count(*) FROM orders"));
+            assertEquals(realOrderAssociations, realOrderAssociations(databaseUrl, schema));
+            assertEquals(existingCustomerFields, existingCustomerFields(databaseUrl, schema));
+            assertEquals(existingProducts, tableContents(databaseUrl, schema, "products"));
+            assertEquals(existingCategories, tableContents(databaseUrl, schema, "categories"));
 
-                assertEquals(1, scalarLong(connection, """
-                        SELECT count(*) FROM orders o
-                        JOIN customers c ON c.id = o.customer_id
-                        WHERE o.id = 1 AND o.demo_data = FALSE AND c.id = 1 AND c.demo_data = FALSE
-                        """));
-                assertEquals(0, scalarLong(connection, """
-                        SELECT count(*) FROM orders o
-                        LEFT JOIN customers c ON c.id = o.customer_id
-                        WHERE o.demo_data = TRUE
-                          AND (c.id IS NULL OR c.demo_data IS DISTINCT FROM TRUE
-                               OR c.owner_id IS DISTINCT FROM o.owner_id
-                               OR LOWER(BTRIM(c.name)) IS DISTINCT FROM LOWER(BTRIM(o.customer_name)))
-                        """), "Every demo order must link to its owner's normalized-name demo profile");
-                assertEquals(1, scalarLong(connection, """
-                        SELECT count(*) FROM orders
-                        WHERE id = 2 AND customer_id <> 1
-                        """), "A demo order sharing a name with a real profile must use its demo counterpart");
-                assertEquals(1, scalarLong(connection, """
-                        SELECT count(*) FROM orders
-                        WHERE id = 3 AND customer_id <> 2
-                        """), "A demo order must not attach to a manually created zero-order real profile");
-                assertEquals(2, scalarLong(connection, """
-                        SELECT count(*) FROM orders
-                        WHERE id IN (5, 6) AND customer_id = 4
-                        """), "Whitespace-normalized duplicate demo profiles must relink deterministically");
-            } finally {
-                connection.rollback();
+            assertEquals(5, scalarLong(databaseUrl, schema,
+                    "SELECT count(*) FROM customers WHERE id <= 5 AND demo_data = FALSE"),
+                    "Every pre-existing profile must remain classified as real");
+            assertEquals(1, scalarLong(databaseUrl, schema, """
+                    SELECT count(*) FROM customers
+                    WHERE owner_id = 1 AND demo_data = FALSE
+                      AND LOWER(BTRIM(name)) = 'aarav mehta'
+                    """), "The matching manual profile must remain real");
+            assertEquals(1, scalarLong(databaseUrl, schema, """
+                    SELECT count(*) FROM customers
+                    WHERE owner_id = 1 AND demo_data = TRUE
+                      AND LOWER(BTRIM(name)) = 'aarav mehta'
+                    """));
+            assertEquals(1, scalarLong(databaseUrl, schema, """
+                    SELECT count(*) FROM customers
+                    WHERE owner_id = 1 AND demo_data = TRUE
+                      AND LOWER(BTRIM(name)) = 'diya shah'
+                    """));
+            assertEquals(1, scalarLong(databaseUrl, schema, """
+                    SELECT count(*) FROM customers
+                    WHERE owner_id = 2 AND demo_data = TRUE
+                      AND LOWER(BTRIM(name)) = 'aarav mehta'
+                    """));
+
+            long ownerOneDemoAarav = scalarLong(databaseUrl, schema, """
+                    SELECT id FROM customers
+                    WHERE owner_id = 1 AND demo_data = TRUE
+                      AND LOWER(BTRIM(name)) = 'aarav mehta'
+                    """);
+            long ownerOneDemoDiya = scalarLong(databaseUrl, schema, """
+                    SELECT id FROM customers
+                    WHERE owner_id = 1 AND demo_data = TRUE
+                      AND LOWER(BTRIM(name)) = 'diya shah'
+                    """);
+            long ownerTwoDemoAarav = scalarLong(databaseUrl, schema, """
+                    SELECT id FROM customers
+                    WHERE owner_id = 2 AND demo_data = TRUE
+                      AND LOWER(BTRIM(name)) = 'aarav mehta'
+                    """);
+            assertNotEquals(1, ownerOneDemoAarav,
+                    "The migrated demo profile must not reuse the manual real profile");
+            assertNotEquals(ownerOneDemoAarav, ownerTwoDemoAarav,
+                    "Profiles with the same name must remain owner-scoped");
+            assertEquals(1, scalarLong(databaseUrl, schema,
+                    "SELECT count(*) FROM orders WHERE id = 2 AND customer_id = " + ownerOneDemoAarav));
+            assertEquals(ownerOneDemoDiya, scalarLong(databaseUrl, schema,
+                    "SELECT customer_id FROM orders WHERE id = 3"));
+            assertEquals(ownerOneDemoDiya, scalarLong(databaseUrl, schema,
+                    "SELECT customer_id FROM orders WHERE id = 4"));
+            assertEquals(ownerTwoDemoAarav, scalarLong(databaseUrl, schema,
+                    "SELECT customer_id FROM orders WHERE id = 6"));
+            assertEquals(0, scalarLong(databaseUrl, schema, """
+                    SELECT count(*)
+                    FROM orders o
+                    JOIN customers c ON c.id = o.customer_id
+                    WHERE o.demo_data = TRUE
+                      AND (c.demo_data IS DISTINCT FROM TRUE
+                           OR c.owner_id IS DISTINCT FROM o.owner_id
+                           OR LOWER(BTRIM(c.name)) IS DISTINCT FROM LOWER(BTRIM(o.customer_name)))
+                    """), "Demo orders must link only to same-owner demo profiles");
+
+            addRealOrderProtectionFixture(databaseUrl, schema);
+            resetDemoData(databaseUrl, schema, 1L);
+
+            Map<Long, Long> associationsAfterReset = realOrderAssociations(databaseUrl, schema);
+            for (Map.Entry<Long, Long> association : realOrderAssociations.entrySet()) {
+                assertEquals(association.getValue(), associationsAfterReset.get(association.getKey()));
+            }
+            assertEquals(1, scalarLong(databaseUrl, schema,
+                    "SELECT count(*) FROM customers WHERE id = 1 AND demo_data = FALSE"),
+                    "The manually created profile must survive demo reset");
+            assertEquals(1, scalarLong(databaseUrl, schema,
+                    "SELECT count(*) FROM customers WHERE id = 2 AND demo_data = FALSE"),
+                    "The profile linked to a real order must remain real");
+            assertEquals(1, scalarLong(databaseUrl, schema,
+                    "SELECT count(*) FROM customers WHERE id = 90 AND demo_data = TRUE"),
+                    "Reset must preserve even a demo-marked profile that has a real order");
+            assertEquals(0, scalarLong(databaseUrl, schema,
+                    "SELECT count(*) FROM customers WHERE id IN ("
+                            + ownerOneDemoAarav + ", " + ownerOneDemoDiya + ")"),
+                    "Reset should remove only safe demo profiles for the selected owner");
+            assertEquals(1, scalarLong(databaseUrl, schema,
+                    "SELECT count(*) FROM customers WHERE id = " + ownerTwoDemoAarav + " AND owner_id = 2 AND demo_data = TRUE"),
+                    "Reset must not delete another owner's demo profile");
+            assertEquals(1, scalarLong(databaseUrl, schema,
+                    "SELECT count(*) FROM orders WHERE id = 7 AND customer_id = 90 AND demo_data = FALSE"));
+            assertEquals(1, scalarLong(databaseUrl, schema,
+                    "SELECT count(*) FROM products WHERE id = 1 AND owner_id = 1 AND demo_data = FALSE"));
+            assertEquals(0, scalarLong(databaseUrl, schema,
+                    "SELECT count(*) FROM products WHERE id = 2 AND owner_id = 1 AND demo_data = TRUE"));
+            assertEquals(1, scalarLong(databaseUrl, schema,
+                    "SELECT count(*) FROM products WHERE id = 3 AND owner_id = 2 AND demo_data = TRUE"));
+            assertEquals(existingCategories, tableContents(databaseUrl, schema, "categories"));
+        } finally {
+            if (schemaCreated) {
+                dropDisposableSchema(databaseUrl, schema);
             }
         }
     }
 
-    private void createV5SchemaAndFixtures(Connection connection) throws SQLException {
-        execute(connection, "CREATE TABLE app_users (id BIGINT PRIMARY KEY)");
-        execute(connection, """
-                CREATE TABLE customers (
-                    id BIGSERIAL PRIMARY KEY,
-                    name VARCHAR(120) NOT NULL,
-                    email VARCHAR(254),
-                    address VARCHAR(500),
-                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    owner_id BIGINT NOT NULL REFERENCES app_users(id)
-                )
-                """);
-        execute(connection, """
-                CREATE TABLE orders (
-                    id BIGINT PRIMARY KEY,
-                    customer_name VARCHAR(255) NOT NULL,
-                    owner_id BIGINT REFERENCES app_users(id),
-                    demo_data BOOLEAN NOT NULL DEFAULT FALSE,
-                    customer_id BIGINT REFERENCES customers(id)
-                )
-                """);
-        execute(connection, "CREATE TABLE products (id BIGINT PRIMARY KEY, name VARCHAR(120) NOT NULL)");
-        execute(connection, "CREATE TABLE categories (id BIGINT PRIMARY KEY, name VARCHAR(120) NOT NULL)");
-        execute(connection, "CREATE UNIQUE INDEX ux_customers_owner_name ON customers (owner_id, LOWER(name))");
-        execute(connection, "INSERT INTO app_users (id) VALUES (1), (2)");
-        execute(connection, """
-                INSERT INTO customers (id, name, owner_id) VALUES
-                    (1, 'Aarav Mehta', 1),
-                    (2, 'Mira Rao', 1),
-                    (3, 'Kabir Nair', 1),
-                    (4, 'Diya Shah', 1),
-                    (5, ' Diya Shah ', 1),
-                    (6, 'Aarav Mehta', 2)
-                """);
-        execute(connection, "ALTER SEQUENCE customers_id_seq RESTART WITH 100");
-        execute(connection, """
-                INSERT INTO orders (id, customer_name, owner_id, demo_data, customer_id) VALUES
-                    (1, 'Aarav Mehta', 1, FALSE, 1),
-                    (2, '  Aarav Mehta ', 1, TRUE, 1),
-                    (3, 'Mira Rao', 1, TRUE, NULL),
-                    (4, 'Kabir Nair', 1, TRUE, 3),
-                    (5, 'Diya Shah', 1, TRUE, 4),
-                    (6, ' Diya Shah ', 1, TRUE, 5)
-                """);
-        execute(connection, "INSERT INTO products VALUES (1, 'Existing product')");
-        execute(connection, "INSERT INTO categories VALUES (1, 'Existing category')");
+    private Flyway flyway(String databaseUrl, String schema, String targetVersion) {
+        return Flyway.configure()
+                .dataSource(databaseUrl, null, null)
+                .schemas(schema)
+                .defaultSchema(schema)
+                .createSchemas(false)
+                .cleanDisabled(true)
+                .baselineOnMigrate(false)
+                .target(MigrationVersion.fromVersion(targetVersion))
+                .load();
     }
 
-    private void executeMigration(Connection connection) throws IOException, SQLException {
-        String path = "db/migration/V6__separate_demo_customer_profiles.sql";
-        try (var stream = getClass().getClassLoader().getResourceAsStream(path)) {
-            if (stream == null) {
-                throw new IOException("Migration resource not found: " + path);
-            }
-            String sql = new String(stream.readAllBytes(), StandardCharsets.UTF_8);
-            for (String statement : sql.split(";")) {
-                if (!statement.isBlank()) {
-                    execute(connection, statement);
-                }
-            }
+    private void createDisposableSchema(String databaseUrl, String schema) throws SQLException {
+        try (Connection connection = DriverManager.getConnection(databaseUrl);
+             Statement statement = connection.createStatement()) {
+            assertEquals("quickcart_v6_test", scalarString(connection, "SELECT current_database()"));
+            statement.execute("CREATE SCHEMA \"" + schema + "\"");
         }
     }
 
-    private Map<Long, Long> realOrderAssociations(Connection connection) throws SQLException {
-        Map<Long, Long> associations = new HashMap<>();
-        try (Statement statement = connection.createStatement();
-             ResultSet rows = statement.executeQuery(
-                     "SELECT id, customer_id FROM orders WHERE demo_data = FALSE ORDER BY id")) {
-            while (rows.next()) {
-                associations.put(rows.getLong("id"), rows.getLong("customer_id"));
-            }
+    private void dropDisposableSchema(String databaseUrl, String schema) throws SQLException {
+        try (Connection connection = DriverManager.getConnection(databaseUrl);
+             Statement statement = connection.createStatement()) {
+            assertEquals("quickcart_v6_test", scalarString(connection, "SELECT current_database()"));
+            statement.execute("DROP SCHEMA IF EXISTS \"" + schema + "\" CASCADE");
         }
-        return associations;
     }
 
-    private List<String> existingCustomerFields(Connection connection) throws SQLException {
-        List<String> fields = new ArrayList<>();
-        try (Statement statement = connection.createStatement();
-             ResultSet rows = statement.executeQuery("""
-                     SELECT id, name, owner_id, email, address
-                     FROM customers
-                     WHERE id <= 6
-                     ORDER BY id
-                     """)) {
-            while (rows.next()) {
-                fields.add(rows.getLong("id") + "|" + rows.getString("name") + "|"
-                        + rows.getLong("owner_id") + "|" + rows.getString("email") + "|"
-                        + rows.getString("address"));
-            }
+    private void seedUsersOrdersAndProducts(String databaseUrl, String schema) throws SQLException {
+        try (Connection connection = connection(databaseUrl, schema);
+             Statement statement = connection.createStatement()) {
+            statement.execute("""
+                    INSERT INTO app_users (id, name, email, password) VALUES
+                        (1, 'Owner One', 'owner-one@example.com', 'test'),
+                        (2, 'Owner Two', 'owner-two@example.com', 'test')
+                    """);
+            statement.execute("""
+                    INSERT INTO orders (id, customer_name, category, amount, status, owner_id, demo_data) VALUES
+                        (1, 'Rhea Sen', 'Electronics', 20.00, 'COMPLETED', 1, FALSE),
+                        (2, ' aARav Mehta ', 'Electronics', 25.00, 'COMPLETED', 1, TRUE),
+                        (3, 'dIya shah', 'Fashion', 30.00, 'COMPLETED', 1, TRUE),
+                        (4, '  DIYA SHAH ', 'Fashion', 31.00, 'COMPLETED', 1, TRUE),
+                        (5, 'aARav mehta', 'Electronics', 40.00, 'COMPLETED', 2, FALSE),
+                        (6, 'AARAV MEHTA ', 'Electronics', 41.00, 'COMPLETED', 2, TRUE)
+                    """);
+            statement.execute("""
+                    INSERT INTO products (id, name, sku, category, price, stock, owner_id, demo_data) VALUES
+                        (1, 'Real product', 'REAL-1', 'Electronics', 10.00, 5, 1, FALSE),
+                        (2, 'Owner one demo product', 'DEMO-1', 'Fashion', 11.00, 4, 1, TRUE),
+                        (3, 'Owner two demo product', 'DEMO-2', 'Electronics', 12.00, 3, 2, TRUE)
+                    """);
         }
-        return fields;
     }
 
-    private String tableContents(Connection connection, String table) throws SQLException {
-        List<String> rows = new ArrayList<>();
-        try (Statement statement = connection.createStatement();
-             ResultSet resultSet = statement.executeQuery("SELECT id, name FROM " + table + " ORDER BY id")) {
-            while (resultSet.next()) {
-                rows.add(resultSet.getLong("id") + "|" + resultSet.getString("name"));
-            }
+    private void createPreV5Profiles(String databaseUrl, String schema) throws SQLException {
+        try (Connection connection = connection(databaseUrl, schema);
+             Statement statement = connection.createStatement()) {
+            statement.execute("""
+                    CREATE TABLE customers (
+                        id BIGSERIAL PRIMARY KEY,
+                        name VARCHAR(120) NOT NULL,
+                        email VARCHAR(254),
+                        address VARCHAR(500),
+                        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        owner_id BIGINT NOT NULL REFERENCES app_users(id)
+                    )
+                    """);
+            statement.execute("""
+                    INSERT INTO customers (id, name, email, address, owner_id) VALUES
+                        (1, 'Aarav Mehta', 'manual@example.com', 'Manual real profile', 1),
+                        (2, 'Rhea Sen', 'rhea@example.com', 'Has a real order', 1),
+                        (3, 'Diya Shah', NULL, NULL, 1),
+                        (4, ' diya shah ', NULL, NULL, 1),
+                        (5, 'Aarav Mehta', 'owner-two@example.com', 'Other owner', 2)
+                    """);
+            statement.execute("ALTER SEQUENCE customers_id_seq RESTART WITH 100");
         }
-        return String.join(",", rows);
     }
 
-    private long scalarLong(Connection connection, String sql) throws SQLException {
-        try (Statement statement = connection.createStatement();
+    private void addRealOrderProtectionFixture(String databaseUrl, String schema) throws SQLException {
+        try (Connection connection = connection(databaseUrl, schema);
+             Statement statement = connection.createStatement()) {
+            statement.execute("""
+                    INSERT INTO customers (id, name, owner_id, demo_data)
+                    VALUES (90, 'Real order protection', 1, TRUE)
+                    """);
+            statement.execute("""
+                    INSERT INTO orders (id, customer_name, category, amount, status, owner_id, demo_data, customer_id)
+                    VALUES (7, 'Real order protection', 'Electronics', 50.00, 'COMPLETED', 1, FALSE, 90)
+                    """);
+        }
+    }
+
+    private void resetDemoData(String databaseUrl, String schema, long ownerId) throws Exception {
+        try (Connection connection = connection(databaseUrl, schema);
+             Statement statement = connection.createStatement()) {
+            statement.execute("DELETE FROM orders WHERE owner_id = " + ownerId + " AND demo_data = TRUE");
+            statement.execute("DELETE FROM products WHERE owner_id = " + ownerId + " AND demo_data = TRUE");
+        }
+
+        Query deleteQuery = CustomerRepository.class
+                .getMethod("deleteDemoProfilesWithoutRealOrders", Long.class)
+                .getAnnotation(Query.class);
+        String sql = deleteQuery.value().replace(":ownerId", "?");
+        try (Connection connection = connection(databaseUrl, schema);
+             PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, ownerId);
+            statement.executeUpdate();
+        }
+    }
+
+    private Connection connection(String databaseUrl, String schema) throws SQLException {
+        Connection connection = DriverManager.getConnection(databaseUrl);
+        try (Statement statement = connection.createStatement()) {
+            statement.execute("SET search_path TO \"" + schema + "\"");
+        } catch (SQLException exception) {
+            connection.close();
+            throw exception;
+        }
+        return connection;
+    }
+
+    private long scalarLong(String databaseUrl, String schema, String sql) throws SQLException {
+        try (Connection connection = connection(databaseUrl, schema);
+             Statement statement = connection.createStatement();
              ResultSet resultSet = statement.executeQuery(sql)) {
             resultSet.next();
             return resultSet.getLong(1);
         }
     }
 
-    private boolean scalarBoolean(Connection connection, String sql) throws SQLException {
-        try (Statement statement = connection.createStatement();
+    private boolean scalarBoolean(String databaseUrl, String schema, String sql) throws SQLException {
+        try (Connection connection = connection(databaseUrl, schema);
+             Statement statement = connection.createStatement();
              ResultSet resultSet = statement.executeQuery(sql)) {
             resultSet.next();
             return resultSet.getBoolean(1);
@@ -253,9 +328,48 @@ class V6MigrationPostgresIntegrationTest {
         }
     }
 
-    private void execute(Connection connection, String sql) throws SQLException {
-        try (Statement statement = connection.createStatement()) {
-            statement.execute(sql);
+    private Map<Long, Long> realOrderAssociations(String databaseUrl, String schema) throws SQLException {
+        Map<Long, Long> associations = new HashMap<>();
+        try (Connection connection = connection(databaseUrl, schema);
+             Statement statement = connection.createStatement();
+             ResultSet rows = statement.executeQuery(
+                     "SELECT id, customer_id FROM orders WHERE demo_data = FALSE ORDER BY id")) {
+            while (rows.next()) {
+                associations.put(rows.getLong("id"), rows.getLong("customer_id"));
+            }
         }
+        return associations;
+    }
+
+    private List<String> existingCustomerFields(String databaseUrl, String schema) throws SQLException {
+        List<String> fields = new ArrayList<>();
+        try (Connection connection = connection(databaseUrl, schema);
+             Statement statement = connection.createStatement();
+             ResultSet rows = statement.executeQuery("""
+                     SELECT id, name, owner_id, email, address
+                     FROM customers
+                     WHERE id <= 5
+                     ORDER BY id
+                     """)) {
+            while (rows.next()) {
+                fields.add(rows.getLong("id") + "|" + rows.getString("name") + "|"
+                        + rows.getLong("owner_id") + "|" + rows.getString("email") + "|"
+                        + rows.getString("address"));
+            }
+        }
+        return fields;
+    }
+
+    private String tableContents(String databaseUrl, String schema, String table) throws SQLException {
+        List<String> rows = new ArrayList<>();
+        try (Connection connection = connection(databaseUrl, schema);
+             Statement statement = connection.createStatement();
+             ResultSet resultSet = statement.executeQuery(
+                     "SELECT id, name FROM " + table + " ORDER BY id")) {
+            while (resultSet.next()) {
+                rows.add(resultSet.getLong("id") + "|" + resultSet.getString("name"));
+            }
+        }
+        return String.join(",", rows);
     }
 }

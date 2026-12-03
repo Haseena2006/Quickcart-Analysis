@@ -23,7 +23,6 @@ public interface CustomerRepository extends JpaRepository<CustomerEntity, Long> 
               AND NOT EXISTS (
                   SELECT 1 FROM orders o
                   WHERE o.customer_id = c.id
-                    AND o.owner_id = :ownerId
                     AND o.demo_data = FALSE
               )
             """, nativeQuery = true)

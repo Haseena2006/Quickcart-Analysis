@@ -12,7 +12,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class V6MigrationSafetyTest {
     private String migration() throws IOException {
-        return Files.readString(Path.of("src/main/resources/db/migration/V6__separate_demo_customer_profiles.sql"));
+        return Files.readString(Path.of("src/main/resources/db/migration/V6__separate_demo_customer_profiles.sql"))
+                .replace("\r\n", "\n");
     }
 
     @Test
@@ -24,16 +25,15 @@ class V6MigrationSafetyTest {
     }
 
     @Test
-    void existingProfilesAreClassifiedOnlyFromTheirOrderAssociations() throws IOException {
+    void existingProfilesWithUnknownProvenanceRemainReal() throws IOException {
         String sql = migration();
-        int start = sql.indexOf("UPDATE customers c");
-        int end = sql.indexOf("INSERT INTO customers", start);
-        String classification = sql.substring(start, end);
+        int reset = sql.indexOf("UPDATE customers\nSET demo_data = FALSE;");
+        int insert = sql.indexOf("INSERT INTO customers", reset);
 
-        assertTrue(classification.contains("o.customer_id = c.id"));
-        assertTrue(classification.contains("o.demo_data = TRUE"));
-        assertTrue(classification.contains("o.demo_data = FALSE"));
-        assertFalse(classification.contains("customer_name"));
+        assertTrue(reset >= 0);
+        assertTrue(insert > reset);
+        assertFalse(sql.contains("UPDATE customers c"));
+        assertTrue(sql.substring(insert).contains("o.demo_data = TRUE"));
     }
 
     @Test

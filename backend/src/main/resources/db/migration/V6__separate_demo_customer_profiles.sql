@@ -1,28 +1,21 @@
 ALTER TABLE customers
     ADD COLUMN IF NOT EXISTS demo_data BOOLEAN NOT NULL DEFAULT FALSE;
 
+ALTER TABLE customers
+    ALTER COLUMN demo_data SET DEFAULT FALSE;
+
+-- V5 linked orders by name only, so existing profiles have no reliable source provenance.
+UPDATE customers
+SET demo_data = FALSE;
+
+ALTER TABLE customers
+    ALTER COLUMN demo_data SET NOT NULL;
+
 -- V5 creates this as a standalone expression index, not a table constraint.
 DROP INDEX IF EXISTS ux_customers_owner_name;
 
 CREATE UNIQUE INDEX IF NOT EXISTS ux_customers_owner_name_demo
     ON customers (owner_id, LOWER(name), demo_data);
-
-UPDATE customers c
-SET demo_data = TRUE
-WHERE EXISTS (
-    SELECT 1
-    FROM orders o
-    WHERE o.customer_id = c.id
-      AND o.owner_id = c.owner_id
-      AND o.demo_data = TRUE
-)
-AND NOT EXISTS (
-    SELECT 1
-    FROM orders o
-    WHERE o.customer_id = c.id
-      AND o.owner_id = c.owner_id
-      AND o.demo_data = FALSE
-);
 
 INSERT INTO customers (name, owner_id, demo_data)
 SELECT DISTINCT ON (o.owner_id, LOWER(BTRIM(o.customer_name)))
