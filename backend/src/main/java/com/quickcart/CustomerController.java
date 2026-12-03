@@ -10,9 +10,12 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.security.Principal;
+import java.math.BigDecimal;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 @RestController
 @RequestMapping("/api/customer-profiles")
@@ -32,10 +35,11 @@ public class CustomerController {
                                   @Size(max = 500) String address) {}
 
     @GetMapping
-    public List<Map<String, Object>> list(Principal principal) {
+    public List<Map<String, Object>> list(@RequestParam(defaultValue = "false") boolean demo,
+                                          Principal principal) {
         UserEntity owner = owner(principal);
-        return customers.findAllByOwnerOrderByNameAsc(owner).stream()
-                .map(customer -> view(customer, owner)).toList();
+        return customers.findAllByOwnerAndDemoDataOrderByNameAsc(owner, demo).stream()
+                .map(customer -> view(customer, owner, demo)).toList();
     }
 
     @PostMapping
@@ -43,10 +47,11 @@ public class CustomerController {
     public Map<String, Object> create(@Valid @RequestBody CustomerRequest request, Principal principal) {
         UserEntity owner = owner(principal);
         String name = request.name().trim();
-        if (customers.existsByOwnerAndNameIgnoreCase(owner, name)) {
+        if (customers.existsByOwnerAndNameIgnoreCaseAndDemoData(owner, name, false)) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Customer already exists");
         }
-        return view(customers.save(new CustomerEntity(name, request.email(), request.address(), owner)), owner);
+        CustomerEntity customer = customers.save(new CustomerEntity(name, request.email(), request.address(), owner));
+        return view(customer, owner, false);
     }
 
     @PutMapping("/{id}")
@@ -54,13 +59,14 @@ public class CustomerController {
                                       Principal principal) {
         UserEntity owner = owner(principal);
         CustomerEntity customer = customers.findByIdAndOwner(id, owner)
+                .filter(existing -> !existing.isDemoData())
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Customer not found"));
         String name = request.name().trim();
-        if (customers.existsByOwnerAndNameIgnoreCaseAndIdNot(owner, name, id)) {
+        if (customers.existsByOwnerAndNameIgnoreCaseAndDemoDataAndIdNot(owner, name, false, id)) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Customer already exists");
         }
         customer.update(name, request.email(), request.address());
-        return view(customers.save(customer), owner);
+        return view(customers.save(customer), owner, false);
     }
 
     @DeleteMapping("/{id}")
@@ -69,9 +75,9 @@ public class CustomerController {
     public void delete(@PathVariable Long id, Principal principal) {
         UserEntity owner = owner(principal);
         CustomerEntity customer = customers.findByIdAndOwner(id, owner)
+                .filter(existing -> !existing.isDemoData())
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Customer not found"));
-        long orderCount = orders.findAllByOwnerAndDemoDataOrderByCreatedAtDesc(owner, false).stream()
-                .filter(order -> order.getCustomerName().equalsIgnoreCase(customer.getName())).count();
+        long orderCount = orders.countByOwnerAndCustomer(owner, customer);
         if (orderCount > 0) {
             throw new ResponseStatusException(HttpStatus.CONFLICT,
                     "Cannot delete a customer with order history; preserve the historical records");
@@ -79,13 +85,14 @@ public class CustomerController {
         customers.delete(customer);
     }
 
-    private Map<String, Object> view(CustomerEntity customer, UserEntity owner) {
-        List<com.quickcart.OrderEntity> customerOrders =
-                orders.findAllByOwnerAndDemoDataOrderByCreatedAtDesc(owner, false).stream()
-                        .filter(order -> order.getCustomerName().equalsIgnoreCase(customer.getName())).toList();
-        java.math.BigDecimal spent = customerOrders.stream()
-                .map(com.quickcart.OrderEntity::getAmount)
-                .reduce(java.math.BigDecimal.ZERO, java.math.BigDecimal::add);
+    private Map<String, Object> view(CustomerEntity customer, UserEntity owner, boolean demo) {
+        List<OrderEntity> customerOrders =
+                orders.findAllByOwnerAndCustomerAndDemoDataOrderByCreatedAtDesc(owner, customer, demo);
+        BigDecimal spent = customerOrders.stream()
+                .filter(order -> !Set.of("CANCELLED", "REFUNDED")
+                        .contains(order.getStatus().toUpperCase(Locale.ROOT)))
+                .map(OrderEntity::getAmount)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
         java.time.LocalDateTime last = customerOrders.stream()
                 .map(com.quickcart.OrderEntity::getCreatedAt)
                 .max(java.time.LocalDateTime::compareTo).orElse(null);
@@ -97,6 +104,7 @@ public class CustomerController {
         result.put("orders", customerOrders.size());
         result.put("spent", spent);
         result.put("last", last == null ? null : last.toString());
+        result.put("demoData", customer.isDemoData());
         return result;
     }
 

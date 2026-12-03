@@ -92,7 +92,18 @@ public class BulkImportService {
         switch (type) {
             case CATEGORIES -> categories.saveAll(analysis.categories());
             case PRODUCTS -> products.saveAll(analysis.products());
-            case ORDERS -> orders.saveAll(analysis.orders());
+            case ORDERS -> {
+                Map<String, CustomerEntity> customerCache = new HashMap<>();
+                for (OrderEntity order : analysis.orders()) {
+                    String key = normalize(order.getCustomerName());
+                    CustomerEntity customer = customerCache.computeIfAbsent(key, ignored ->
+                            customers.findByOwnerAndNameIgnoreCaseAndDemoData(owner, order.getCustomerName(), false)
+                                    .orElseGet(() -> customers.save(new CustomerEntity(
+                                            order.getCustomerName(), null, null, owner))));
+                    order.setCustomer(customer);
+                }
+                orders.saveAll(analysis.orders());
+            }
         }
         return new ImportResult(type.name().toLowerCase(Locale.ROOT), analysis.preview().validRows());
     }
@@ -211,9 +222,7 @@ public class BulkImportService {
                         if (!seenOrders.add(fingerprint)) errors.add("Order is duplicated in this file");
                     }
                     if (errors.isEmpty()) {
-                        CustomerEntity customerEntity = customers.findByOwnerAndNameIgnoreCase(owner, customer)
-                                .orElseGet(() -> customers.save(new CustomerEntity(customer, null, null, owner)));
-                        orderRows.add(new OrderEntity(customer, category, amount, status, owner, customerEntity, false));
+                        orderRows.add(new OrderEntity(customer, category, amount, status, owner, null, false));
                     }
                 }
             }

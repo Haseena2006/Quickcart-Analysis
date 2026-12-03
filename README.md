@@ -83,6 +83,7 @@ Open the Vite URL (normally `http://127.0.0.1:5173`). To use a different backend
 | GET, POST | `/api/categories` | List or create categories for the authenticated account |
 | PUT, DELETE | `/api/categories/{id}` | Rename or delete an account-owned category |
 | GET | `/api/customers` | Account-scoped customer summary |
+| GET, POST | `/api/customer-profiles` | Source-separated customer profiles; GET accepts `demo=true|false` |
 | GET, POST, PUT, DELETE | `/api/products` | Account-scoped product management |
 | GET | `/api/imports/templates/{type}` | Download a products, categories or orders CSV template |
 | POST | `/api/imports/{type}/preview` | Validate a CSV and report row-level errors without saving |
@@ -92,7 +93,7 @@ Open the Vite URL (normally `http://127.0.0.1:5173`). To use a different backend
 
 Only registration, login and health are public. Other endpoints require a valid Bearer JWT. Authenticated `USER` and `ADMIN` accounts can read categories; only `ADMIN` accounts can create, rename or delete them. The browser persists the token in local storage to preserve the existing stateless bearer architecture; it is not shown in the UI, and unauthorized/expired sessions are cleared and returned to login. Use HTTPS in production.
 
-Dashboard totals, order history, products and customer summaries are queried from PostgreSQL and scoped to the logged-in user. `demo=true` selects only demo records; `demo=false` selects real records. The order list and order-details endpoints default to demo records, matching the initial UI view; pass `demo=false` to retrieve real orders. Demo orders/products carry a `demo_data` marker, are labelled in the UI and can be reset independently. The date range applies to dashboard aggregates. Customer details are summarized from order names; customer email/address and a separate customer profile are not collected.
+Dashboard totals, order history, products and customer profiles are queried from PostgreSQL and scoped to the logged-in user. `demo=true` selects only demo records; `demo=false` selects real records. Customer profiles carry the same `demo_data` classification, and profile order totals use only orders from the selected source. Manually created and CSV-imported profiles default to real data. The order list and order-details endpoints default to demo records, matching the initial UI view; pass `demo=false` to retrieve real orders. Demo orders/products carry a `demo_data` marker, are labelled in the UI and can be reset independently. The date range applies to dashboard aggregates.
 
 Categories are stored per account and are backfilled from existing product and order records. Product and order creation requires a category owned by the authenticated account. Renaming a category updates its account's product and order records so revenue remains associated with the renamed category; deletion is rejected while products or historical orders still reference it. Bulk category imports follow the same ADMIN-only write policy as category creation.
 

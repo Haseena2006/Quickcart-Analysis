@@ -218,7 +218,7 @@ public class ApiController {
                         "Select a category belonging to this account"));
         String status = normalizeOrderStatus(request.status());
         String customerName = request.customerName().trim();
-        CustomerEntity customer = customerProfiles.findByOwnerAndNameIgnoreCase(owner, customerName)
+        CustomerEntity customer = customerProfiles.findByOwnerAndNameIgnoreCaseAndDemoData(owner, customerName, false)
                 .orElseGet(() -> customerProfiles.save(new CustomerEntity(customerName, null, null, owner)));
         OrderEntity saved = orders.save(new OrderEntity(customerName, category,
                 request.amount(), status, owner, customer, false));
