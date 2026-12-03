@@ -61,19 +61,24 @@ describe('customer data mode switching', () => {
     vi.clearAllMocks();
   });
 
-  async function renderApp(realCustomerRequest) {
+  async function renderApp(demoCustomerRequest, hasDemoData = true) {
     api.get.mockImplementation((path, options = {}) => {
       if (path === '/auth/me') {
-        return Promise.resolve({ data: { name: 'Store owner', email: 'owner@example.com' } });
+        return Promise.resolve({ data: { name: 'Store owner', email: 'owner@example.com', role: 'USER' } });
       }
       if (path === '/dashboard/overview') {
-        return Promise.resolve({ data: { totalOrders: 0, totalRevenue: 0, hasDemoData: true } });
+        return Promise.resolve({ data: {
+          totalOrders: 0, totalRevenue: 0, totalCustomerProfiles: 1,
+          uniqueBuyers: 1, totalCategories: 2, totalProducts: 7, hasDemoData
+        } });
       }
       if (path === '/orders' || path === '/products' || path === '/categories') {
         return Promise.resolve({ data: [] });
       }
       if (path === '/customer-profiles') {
-        return options.params?.demo ? Promise.resolve({ data: demoCustomers }) : realCustomerRequest;
+        return options.params?.demo
+          ? demoCustomerRequest
+          : Promise.resolve({ data: realCustomers });
       }
       throw new Error(`Unexpected API request: ${path}`);
     });
@@ -83,48 +88,57 @@ describe('customer data mode switching', () => {
     await settle();
   }
 
-  async function openCustomersAndSwitchToReal() {
+  async function openCustomersAndSwitchToDemo() {
     await act(async () => findButton('Customers').click());
-    await act(async () => findButton('View real data').click());
+    await act(async () => findButton('Demo Data').click());
     await settle();
   }
 
-  it('hides demo customers while real profiles are pending, then shows only real profiles', async () => {
-    const realRequest = deferred();
-    await renderApp(realRequest.promise);
+  it('starts in Real Data mode and hides real customers while demo profiles are pending', async () => {
+    const demoRequest = deferred();
+    await renderApp(demoRequest.promise);
     await act(async () => findButton('Customers').click());
-    expect(container.textContent).toContain('Demo Buyer');
+    expect(container.textContent).toContain('Real Buyer');
 
-    await act(async () => findButton('View real data').click());
+    await act(async () => findButton('Demo Data').click());
     await settle();
 
-    expect(container.textContent).not.toContain('Demo Buyer');
+    expect(container.textContent).not.toContain('Real Buyer');
     expect(container.textContent).toContain('Loading customers');
-    expect(api.get).toHaveBeenCalledWith('/customer-profiles', { params: { demo: false } });
+    expect(api.get).toHaveBeenCalledWith('/customer-profiles', { params: { demo: true } });
 
     await act(async () => {
-      realRequest.resolve({ data: realCustomers });
-      await realRequest.promise;
+      demoRequest.resolve({ data: demoCustomers });
+      await demoRequest.promise;
     });
     await settle();
 
-    expect(container.textContent).toContain('Real Buyer');
-    expect(container.textContent).not.toContain('Demo Buyer');
+    expect(container.textContent).toContain('Demo Buyer');
+    expect(container.textContent).not.toContain('Real Buyer');
   });
 
-  it('shows an error instead of demo customers when the real profile request fails', async () => {
-    const realRequest = deferred();
-    await renderApp(realRequest.promise);
-    await openCustomersAndSwitchToReal();
+  it('shows an error instead of real customers when the demo profile request fails', async () => {
+    const demoRequest = deferred();
+    await renderApp(demoRequest.promise);
+    await openCustomersAndSwitchToDemo();
 
     await act(async () => {
-      realRequest.reject(new Error('request failed'));
-      await realRequest.promise.catch(() => {});
+      demoRequest.reject(new Error('request failed'));
+      await demoRequest.promise.catch(() => {});
     });
     await settle();
 
-    expect(container.textContent).not.toContain('Demo Buyer');
+    expect(container.textContent).not.toContain('Real Buyer');
     expect(container.querySelector('[role="alert"]')?.textContent)
       .toContain('Could not load customers');
+  });
+
+  it('keeps the mode selector available when no demo data exists', async () => {
+    await renderApp(Promise.resolve({ data: [] }), false);
+
+    expect(findButton('Real Data')).toBeTruthy();
+    expect(findButton('Demo Data')).toBeTruthy();
+    expect(findButton('Real Data').getAttribute('aria-pressed')).toBe('true');
+    expect(api.get).toHaveBeenCalledWith('/customer-profiles', { params: { demo: false } });
   });
 });

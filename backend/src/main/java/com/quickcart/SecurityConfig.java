@@ -147,6 +147,11 @@ public class SecurityConfig {
                         // Admin-only category operations
                         .requestMatchers(
                                 HttpMethod.POST,
+                                "/api/categories/recover"
+                        ).authenticated()
+
+                        .requestMatchers(
+                                HttpMethod.POST,
                                 "/api/categories",
                                 "/api/categories/**",
                                 "/api/imports/categories",

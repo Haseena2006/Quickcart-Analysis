@@ -8,6 +8,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.mock.web.MockMultipartFile;
 
 import java.util.List;
+import java.util.stream.StreamSupport;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -155,6 +156,59 @@ class BulkImportServiceTest {
                 "customerName,category,amount\nAlex,Electronics,25.00,extra\n"), owner);
 
         assertEquals("extra", preview.rows().get(0).values().get("extraColumn1"));
+    }
+
+    @Test
+    void customerPreviewRejectsNormalizedDuplicatesAgainstRealProfiles() {
+        when(categories.findAllByOwnerOrderByNameAsc(owner)).thenReturn(List.of());
+        when(customers.findAllByOwnerAndDemoDataOrderByNameAsc(owner, false))
+                .thenReturn(List.of(new CustomerEntity("Ava Shah", null, null, owner)));
+
+        var preview = imports.preview(BulkImportService.ImportType.CUSTOMERS, csv(
+                "name,email,address\n"
+                        + " ava shah ,ava@example.com,Somewhere\n"
+                        + "Mira Rao,,\n"), owner);
+
+        assertEquals(1, preview.validRows());
+        assertEquals(1, preview.invalidRows());
+        assertTrue(preview.rows().get(0).errors().contains("Customer already exists"));
+        verify(customers, never()).save(any(CustomerEntity.class));
+    }
+
+    @Test
+    void customerImportCreatesRealProfilesWithoutCreatingOrdersOrTouchingProducts() {
+        when(categories.findAllByOwnerOrderByNameAsc(owner)).thenReturn(List.of());
+        when(customers.findAllByOwnerAndDemoDataOrderByNameAsc(owner, false)).thenReturn(List.of());
+        when(customers.saveAll(anyList())).thenAnswer(invocation -> invocation.getArgument(0));
+
+        var result = imports.importCsv(BulkImportService.ImportType.CUSTOMERS, csv(
+                "name,email,address\n"
+                        + "Mira Rao,mira@example.com,Somewhere\n"
+                        + "Aarav Mehta,,\n"), owner);
+
+        assertEquals("customers", result.type());
+        assertEquals(2, result.importedCount());
+        verify(customers).saveAll(argThat(rows -> {
+            List<CustomerEntity> imported = StreamSupport.stream(rows.spliterator(), false).toList();
+            return imported.size() == 2 && imported.stream().noneMatch(CustomerEntity::isDemoData);
+        }));
+        verify(orders, never()).saveAll(anyList());
+        verify(products, never()).saveAll(anyList());
+    }
+
+    @Test
+    void customerImportRejectsBadEmailAndDuplicateRowsAtomically() {
+        when(categories.findAllByOwnerOrderByNameAsc(owner)).thenReturn(List.of());
+        when(customers.findAllByOwnerAndDemoDataOrderByNameAsc(owner, false)).thenReturn(List.of());
+
+        var preview = imports.preview(BulkImportService.ImportType.CUSTOMERS, csv(
+                "name,email,address\n"
+                        + "Mira Rao,not-an-email,\n"
+                        + " mira rao ,,\n"), owner);
+
+        assertEquals(0, preview.validRows());
+        assertEquals(2, preview.invalidRows());
+        verify(customers, never()).saveAll(anyList());
     }
 
     private MockMultipartFile csv(String content) {

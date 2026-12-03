@@ -13,8 +13,10 @@ import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -172,5 +174,29 @@ class CustomerControllerTest {
         assertEquals("New Name", originalProfile.getName());
         assertEquals("Old Name", historicalOrder.getCustomerName());
         org.junit.jupiter.api.Assertions.assertSame(originalProfile, historicalOrder.getCustomer());
+    }
+
+    @Test
+    void deletingCustomerWithAnyOrderHistoryIsRejected() {
+        CustomerEntity customer = new CustomerEntity("Buyer", null, null, owner);
+        when(customers.findByIdAndOwner(17L, owner)).thenReturn(Optional.of(customer));
+        when(orders.countByOwnerAndCustomer(owner, customer)).thenReturn(1L);
+
+        assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                () -> controller.delete(17L, principal));
+
+        verify(customers, never()).delete(customer);
+    }
+
+    @Test
+    void deletingOrderlessCustomerIsOwnerScoped() {
+        CustomerEntity customer = new CustomerEntity("Buyer", null, null, owner);
+        when(customers.findByIdAndOwner(17L, owner)).thenReturn(Optional.of(customer));
+        when(orders.countByOwnerAndCustomer(owner, customer)).thenReturn(0L);
+
+        controller.delete(17L, principal);
+
+        verify(customers).delete(customer);
+        verify(customers).findByIdAndOwner(17L, owner);
     }
 }

@@ -9,6 +9,7 @@ import java.util.Optional;
 
 public interface CustomerRepository extends JpaRepository<CustomerEntity, Long> {
     List<CustomerEntity> findAllByOwnerAndDemoDataOrderByNameAsc(UserEntity owner, boolean demoData);
+    long countByOwnerAndDemoData(UserEntity owner, boolean demoData);
     Optional<CustomerEntity> findByIdAndOwner(Long id, UserEntity owner);
     Optional<CustomerEntity> findByOwnerAndNameIgnoreCaseAndDemoData(UserEntity owner, String name, boolean demoData);
     boolean existsByOwnerAndNameIgnoreCaseAndDemoData(UserEntity owner, String name, boolean demoData);

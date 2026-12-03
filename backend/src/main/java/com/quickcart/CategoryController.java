@@ -9,9 +9,13 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.security.Principal;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 @RestController
 @RequestMapping("/api/categories")
@@ -30,12 +34,57 @@ public class CategoryController {
     }
 
     public record CategoryRequest(@NotBlank @Size(max = 80) String name) {}
+    public record CategoryRecoveryRequest(boolean useStarterCategories) {}
 
     @GetMapping
     public List<Map<String, Object>> list(Principal principal) {
         UserEntity owner = owner(principal);
         return categories.findAllByOwnerOrderByNameAsc(owner).stream()
                 .map(category -> view(category, owner)).toList();
+    }
+
+    @PostMapping("/recover")
+    @Transactional
+    public Map<String, Object> recover(@RequestBody(required = false) CategoryRecoveryRequest request,
+                                       Principal principal) {
+        UserEntity owner = owner(principal);
+        List<CategoryEntity> existing = categories.findAllByOwnerOrderByNameAsc(owner);
+        Map<String, String> candidates = new LinkedHashMap<>();
+
+        for (boolean demoData : List.of(false, true)) {
+            products.findAllByOwnerAndDemoDataOrderByIdDesc(owner, demoData)
+                    .forEach(product -> addCandidate(candidates, product.getCategory()));
+            orders.findAllByOwnerAndDemoDataOrderByCreatedAtDesc(owner, demoData)
+                    .forEach(order -> addCandidate(candidates, order.getCategory()));
+        }
+
+        Set<String> existingNames = new LinkedHashSet<>();
+        existing.forEach(category -> existingNames.add(normalize(category.getName())));
+        List<CategoryEntity> missing = new ArrayList<>();
+        for (Map.Entry<String, String> candidate : candidates.entrySet()) {
+            if (existingNames.add(candidate.getKey())) {
+                missing.add(new CategoryEntity(candidate.getValue(), owner));
+            }
+        }
+
+        boolean starterCategoriesAvailable = candidates.isEmpty() && existing.isEmpty();
+        boolean starterCategoriesAdded = false;
+        if (starterCategoriesAvailable && request != null && request.useStarterCategories()) {
+            DefaultCategories.STARTER.forEach(name -> {
+                if (existingNames.add(normalize(name))) {
+                    missing.add(new CategoryEntity(name, owner));
+                }
+            });
+            starterCategoriesAdded = !missing.isEmpty();
+            starterCategoriesAvailable = false;
+        }
+
+        List<CategoryEntity> saved = missing.isEmpty() ? List.of() : categories.saveAll(missing);
+        return Map.of(
+                "recoveredCount", saved.size(),
+                "categoryCount", existing.size() + saved.size(),
+                "starterCategoriesAvailable", starterCategoriesAvailable,
+                "starterCategoriesAdded", starterCategoriesAdded);
     }
 
     @PostMapping
@@ -93,6 +142,20 @@ public class CategoryController {
 
     private String cleanName(String name) {
         return name.trim();
+    }
+
+    private void addCandidate(Map<String, String> candidates, String rawName) {
+        if (rawName == null || rawName.isBlank()) return;
+        String name = rawName.trim();
+        if (name.length() > 255) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "A category value exceeds the database's supported length and cannot be recovered automatically");
+        }
+        candidates.putIfAbsent(normalize(name), name);
+    }
+
+    private String normalize(String name) {
+        return name.trim().toLowerCase(Locale.ROOT);
     }
 
     private Map<String, Object> view(CategoryEntity category, UserEntity owner) {

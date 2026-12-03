@@ -25,6 +25,11 @@ const money = value => new Intl.NumberFormat('en-IN', {
 const dateFmt = value => value ? new Date(value).toLocaleDateString('en-IN', {
   day: '2-digit', month: 'short', year: 'numeric'
 }) : '—';
+const localToday = () => {
+  const date = new Date();
+  date.setMinutes(date.getMinutes() - date.getTimezoneOffset());
+  return date.toISOString().slice(0, 10);
+};
 
 export default function App() {
   const [token, setToken] = useState(localStorage.getItem('qc_token'));
@@ -45,12 +50,13 @@ export default function App() {
   const [customerLoadState, setCustomerLoadState] = useState({ mode: null, status: 'loading' });
   const refreshRequestId = useRef(0);
   const [loading, setLoading] = useState(false);
+  const [workspaceError, setWorkspaceError] = useState('');
   const [live, setLive] = useState(false);
   const [toast, setToast] = useState('');
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('All');
   const [period, setPeriod] = useState('7 days');
-  const [demoMode, setDemoMode] = useState(true);
+  const [demoMode, setDemoMode] = useState(false);
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
   const [notifications, setNotifications] = useState([]);
@@ -60,7 +66,9 @@ export default function App() {
   const [categoryForm, setCategoryForm] = useState({ name: '' });
   const [customerEditing, setCustomerEditing] = useState(null);
   const [customerForm, setCustomerForm] = useState({ name: '', email: '', address: '' });
-  const [orderForm, setOrderForm] = useState({ customerName: '', category: '', amount: '', status: 'COMPLETED' });
+  const [orderForm, setOrderForm] = useState({
+    customerName: '', category: '', amount: '', status: 'COMPLETED', orderDate: localToday()
+  });
   const [productForm, setProductForm] = useState({ name: '', sku: '', category: '', price: '', stock: '' });
   const [profileName, setProfileName] = useState('');
   const [currentPassword, setCurrentPassword] = useState('');
@@ -76,6 +84,8 @@ export default function App() {
   const [importPreview, setImportPreview] = useState(null);
   const [importBusy, setImportBusy] = useState(false);
   const [importError, setImportError] = useState('');
+  const [categoryRecoveryBusy, setCategoryRecoveryBusy] = useState(false);
+  const [starterCategoriesAvailable, setStarterCategoriesAvailable] = useState(false);
 
   const notify = useCallback(message => {
     setToast(message);
@@ -93,20 +103,35 @@ export default function App() {
     setProducts([]);
     setCategories([]);
     setCustomers([]);
-    setCustomerLoadState({ mode: true, status: 'loading' });
+    setCustomerLoadState({ mode: false, status: 'loading' });
+    setWorkspaceError('');
     setNotifications([]);
     setSearch('');
     setStatusFilter('All');
     setAuthReady(true);
     setLive(false);
-    setDemoMode(true);
+    setDemoMode(false);
     setPage('Overview');
   }, []);
+
+  function changeDataMode(nextMode) {
+    if (nextMode === demoMode) return;
+    refreshRequestId.current += 1;
+    setLoading(true);
+    setWorkspaceError('');
+    setOverview(null);
+    setOrders([]);
+    setProducts([]);
+    setCustomers([]);
+    setCustomerLoadState({ mode: nextMode, status: 'loading' });
+    setDemoMode(nextMode);
+  }
 
   const refresh = useCallback(async (silent = false) => {
     const requestId = ++refreshRequestId.current;
     if (!silent) {
       setLoading(true);
+      setWorkspaceError('');
       setCustomerLoadState({ mode: demoMode, status: 'loading' });
     }
     try {
@@ -129,6 +154,7 @@ export default function App() {
     } catch (error) {
       if (requestId !== refreshRequestId.current) return false;
       setCustomerLoadState({ mode: demoMode, status: 'error' });
+      if (!silent) setWorkspaceError(error.response?.data?.message || 'Could not load workspace data');
       if (error.response?.status === 401) logout();
       else if (!silent) notify(error.response?.data?.message || 'Could not load workspace data');
       return false;
@@ -138,7 +164,11 @@ export default function App() {
   }, [demoMode, dateFrom, dateTo, logout, notify]);
 
   useEffect(() => {
+    setOverview(null);
+    setOrders([]);
+    setProducts([]);
     setCustomers([]);
+    setWorkspaceError('');
     setCustomerLoadState({ mode: demoMode, status: 'loading' });
   }, [demoMode]);
 
@@ -224,7 +254,10 @@ export default function App() {
     try {
       await api.post('/orders', { ...orderForm, amount: Number(orderForm.amount) });
       setModal('');
-      setOrderForm({ customerName: '', category: categories[0]?.name || '', amount: '', status: 'COMPLETED' });
+      setOrderForm({
+        customerName: '', category: categories[0]?.name || '', amount: '', status: 'COMPLETED',
+        orderDate: localToday()
+      });
       await refresh(true);
       notify('Order created successfully');
     } catch (error) {
@@ -334,10 +367,37 @@ export default function App() {
     }
   }
 
+  async function recoverCategories(useStarterCategories = false) {
+    setCategoryRecoveryBusy(true);
+    try {
+      const response = await api.post('/categories/recover', { useStarterCategories });
+      setStarterCategoriesAvailable(Boolean(response.data.starterCategoriesAvailable));
+      const refreshed = await refresh(true);
+      if (!refreshed) {
+        notify('Categories were recovered, but the list could not be refreshed');
+        return;
+      }
+      if (response.data.starterCategoriesAdded) {
+        notify('Starter categories added to this account');
+      } else if (response.data.recoveredCount > 0) {
+        notify(`${response.data.recoveredCount} categories recovered from this account's records`);
+      } else if (response.data.starterCategoriesAvailable) {
+        notify('No categories were found in this account’s products or orders. Starter categories are available.');
+      } else {
+        notify('All categories are already available');
+      }
+    } catch (error) {
+      notify(error.response?.data?.message || 'Categories could not be recovered');
+    } finally {
+      setCategoryRecoveryBusy(false);
+    }
+  }
+
   async function loadDemo() {
     try {
       const response = await api.post('/demo-data');
-      setDemoMode(true);
+      if (demoMode) await refresh();
+      else changeDataMode(true);
       notify(response.data.alreadyLoaded ? 'Demo data is ready' : 'Demo data added — separate from real sales');
     } catch (error) {
       notify(error.response?.data?.message || 'Demo data could not be loaded');
@@ -348,8 +408,8 @@ export default function App() {
     if (!window.confirm('Reset only this account’s demo data? Real orders and products will not be changed.')) return;
     try {
       await api.delete('/demo-data');
-      setDemoMode(false);
-      if (!demoMode) await refresh(true);
+      if (demoMode) changeDataMode(false);
+      else await refresh(true);
       notify('Demo data reset');
     } catch (error) {
       notify(error.response?.data?.message || 'Demo data could not be reset');
@@ -501,11 +561,15 @@ export default function App() {
       setModal('');
       setImportFile(null);
       setImportPreview(null);
-      if (demoMode) setDemoMode(false);
-      const refreshed = demoMode || await refresh(true);
-      notify(refreshed
-        ? `${response.data.importedCount} ${importType} imported successfully`
-        : `${response.data.importedCount} ${importType} imported, but the workspace could not be refreshed`);
+      if (demoMode) changeDataMode(false);
+      else {
+        const refreshed = await refresh(true);
+        if (!refreshed) {
+          notify(`${response.data.importedCount} ${importType} imported, but the workspace could not be refreshed`);
+          return;
+        }
+      }
+      notify(`${response.data.importedCount} ${importType} imported successfully`);
     } catch (error) {
       if (error.response?.status === 422 && error.response.data?.rows) {
         setImportPreview(error.response.data);
@@ -627,18 +691,27 @@ export default function App() {
             <div className="heading-actions">
               <span className={`connection-pill ${live ? 'online' : ''}`}><i /> {live ? 'Live connection' : 'Auto-refreshing'}</span>
               <button className="button secondary" onClick={() => refresh()}><RefreshCw size={15} /> Refresh</button>
-              {hasDemoData && (
-                <button className={`button ${demoMode ? 'secondary' : 'secondary'}`} onClick={() => setDemoMode(value => !value)}>
-                  {demoMode ? 'View real data' : 'View demo data'}
-                </button>
-              )}
+              <div className="mode-switch" role="group" aria-label="Select data mode">
+                <button type="button" className={!demoMode ? 'active' : ''} aria-pressed={!demoMode}
+                  onClick={() => changeDataMode(false)}>Real Data</button>
+                <button type="button" className={demoMode ? 'active' : ''} aria-pressed={demoMode}
+                  onClick={() => changeDataMode(true)}>Demo Data</button>
+              </div>
               {demoMode && <span className="demo-label">DEMO DATA</span>}
-              {['Overview', 'Orders'].includes(page) && !demoMode && <button className="button primary" onClick={() => { setOrderForm({ customerName: '', category: categories[0]?.name || '', amount: '' }); setModal('order'); }}><Plus size={16} /> Add order</button>}
-              {page === 'Products' && !demoMode && <button className="button primary" onClick={() => { setEditing(null); setProductForm({ name: '', sku: '', category: categories[0]?.name || '', price: '', stock: '' }); setModal('product'); }}><Plus size={16} /> Add product</button>}
+              {demoMode && !hasDemoData && <button className="button secondary" onClick={loadDemo}><Sparkles size={15} /> Load demo data</button>}
+              {['Overview', 'Orders'].includes(page) && !demoMode && (categories.length
+                ? <button className="button primary" onClick={() => { setOrderForm({ customerName: '', category: categories[0].name, amount: '', status: 'COMPLETED', orderDate: localToday() }); setModal('order'); }}><Plus size={16} /> Add order</button>
+                : <button className="button secondary" onClick={() => setPage('Categories')}><Tag size={15} /> Recover categories</button>)}
+              {page === 'Products' && !demoMode && (categories.length
+                ? <button className="button primary" onClick={() => { setEditing(null); setProductForm({ name: '', sku: '', category: categories[0].name, price: '', stock: '' }); setModal('product'); }}><Plus size={16} /> Add product</button>
+                : <button className="button secondary" onClick={() => setPage('Categories')}><Tag size={15} /> Recover categories</button>)}
             </div>
           </div>
 
-          {loading && !overview ? <div className="loading-state"><span className="spinner" /> Loading your workspace…</div> : (
+          {page !== 'Customers' && loading && !overview ? <div className="loading-state" role="status"><span className="spinner" /> Loading your workspace…</div>
+            : page !== 'Customers' && workspaceError && !overview ? <div className="loading-state" role="alert">
+              <p>{workspaceError}</p><button className="button secondary" onClick={() => refresh()}><RefreshCw size={15} /> Retry</button>
+            </div> : (
             <>
               {page === 'Overview' && (
                 <>
@@ -651,10 +724,22 @@ export default function App() {
                         <small>Import product, category and order CSV files from Reports. Imported records are kept separate from demo data.</small>
                       </div>
                       <div className="onboarding-actions">
-                        <button className="button primary" onClick={() => setModal('order')}><Plus size={15} /> Create first order</button>
-                        <button className="button secondary" onClick={() => { setPage('Products'); setModal('product'); }}><Package size={15} /> Add product</button>
+                        <button className="button primary" onClick={() => categories.length
+                          ? (setOrderForm({ customerName: '', category: categories[0].name, amount: '', status: 'COMPLETED', orderDate: localToday() }), setModal('order'))
+                          : setPage('Categories')}>
+                          {categories.length ? <><Plus size={15} /> Create first order</> : <><Tag size={15} /> Recover categories</>}
+                        </button>
+                        <button className="button secondary" onClick={() => {
+                          setPage(categories.length ? 'Products' : 'Categories');
+                          if (categories.length) {
+                            setProductForm({ name: '', sku: '', category: categories[0].name, price: '', stock: '' });
+                            setModal('product');
+                          }
+                        }}>
+                          {categories.length ? <><Package size={15} /> Add product</> : <><Tag size={15} /> Recover categories</>}
+                        </button>
                         <button className="button secondary" onClick={() => setPage('Reports')}><Upload size={15} /> Import CSV</button>
-                        <button className="text-button" onClick={loadDemo}>View demo data <ChevronRight size={14} /></button>
+                        <button className="text-button" onClick={loadDemo}>Load demo data <ChevronRight size={14} /></button>
                       </div>
                     </section>
                   )}
@@ -671,8 +756,11 @@ export default function App() {
                   <div className="metric-grid">
                     <Metric icon={TrendingUp} label="Total revenue" value={money(totalRevenue)} hint={demoMode ? 'Demo sales only' : 'Real recorded orders'} tint="violet" />
                     <Metric icon={ShoppingBag} label="Total orders" value={totalOrders.toLocaleString('en-IN')} hint={demoMode ? 'Demo orders only' : 'Real recorded orders'} tint="blue" />
-                    <Metric icon={Users} label="Customers" value={Number(overview?.totalCustomers || 0).toLocaleString('en-IN')} hint="Unique buyers in this period" tint="teal" />
+                    <Metric icon={Users} label="Customer profiles" value={Number(overview?.totalCustomerProfiles || 0).toLocaleString('en-IN')} hint="Selected source · account-wide" tint="teal" />
+                    <Metric icon={Users} label="Unique buyers" value={Number(overview?.uniqueBuyers ?? overview?.totalCustomers ?? 0).toLocaleString('en-IN')} hint="Selected source and date range" tint="teal" />
                     <Metric icon={Package} label="Products" value={products.length.toLocaleString('en-IN')} hint={demoMode ? 'Demo catalogue' : 'Your catalogue'} tint="orange" />
+                    <Metric icon={Tag} label="Categories" value={Number(overview?.totalCategories || 0).toLocaleString('en-IN')} hint="Account-wide categories" tint="blue" />
+                    <Metric icon={Activity} label="Average order value" value={money(averageOrder)} hint="Revenue-eligible orders" tint="violet" />
                   </div>
                   <div className="chart-grid">
                     <section className="panel revenue-panel">
@@ -698,7 +786,23 @@ export default function App() {
                     <button className="button secondary" onClick={() => exportCsv(filteredOrders, 'quickcart-orders.csv')}><Download size={15} /> Export CSV</button>
                   </div>
                   {demoMode && <p className="demo-notice">Demo orders are sample records and are not real customer sales.</p>}
-                  <OrderTable rows={pageOrders} onOrderClick={openOrderDetails} />
+                  {filteredOrders.length ? <OrderTable rows={pageOrders} onOrderClick={openOrderDetails} /> : (
+                    <Empty
+                      icon={ShoppingBag}
+                      title={orders.length ? 'No matching orders' : demoMode ? 'No demo orders' : 'No orders yet'}
+                      text={orders.length
+                        ? 'Try another search or status filter.'
+                        : demoMode ? 'Demo orders are optional and separate from real business records.'
+                          : 'Create an order to begin tracking real sales.'}
+                      action={orders.length ? null : demoMode && !hasDemoData
+                        ? <button className="button secondary" onClick={loadDemo}><Sparkles size={15} /> Load demo data</button>
+                        : !demoMode && categories.length
+                          ? <button className="button primary" onClick={() => { setOrderForm({ customerName: '', category: categories[0].name, amount: '', status: 'COMPLETED', orderDate: localToday() }); setModal('order'); }}><Plus size={15} /> Add order</button>
+                          : !demoMode
+                            ? <button className="button secondary" onClick={() => setPage('Categories')}><Tag size={15} /> Recover categories first</button>
+                            : null}
+                    />
+                  )}
                   {filteredOrders.length > pageSize && <div className="pagination"><span>Showing {orderPage * pageSize + 1}–{Math.min((orderPage + 1) * pageSize, filteredOrders.length)} of {filteredOrders.length}</span><button className="button secondary" disabled={orderPage === 0} onClick={() => setOrderPage(value => value - 1)}>Previous</button><button className="button secondary" disabled={(orderPage + 1) * pageSize >= filteredOrders.length} onClick={() => setOrderPage(value => value + 1)}>Next</button></div>}
                 </section>
               )}
@@ -711,7 +815,10 @@ export default function App() {
                     {products.filter(product => `${product.name} ${product.sku || ''} ${product.category}`.toLowerCase().includes(search.toLowerCase())).map(product => (
                       <tr key={product.id}><td><div className="product-cell"><div className="product-thumb"><Package size={17} /></div><strong>{product.name}</strong>{product.demoData && <span className="demo-label">DEMO</span>}</div></td><td>{product.sku || '—'}</td><td>{product.category}</td><td className="amount">{money(product.price)}</td><td>{product.stock}</td><td><span className={`status-badge ${Number(product.stock) > 5 ? 'good' : 'warning'}`}>{Number(product.stock) > 5 ? 'In stock' : 'Low stock'}</span></td><td>{product.demoData ? <span className="demo-readonly">Sample</span> : <div className="row-actions"><button className="icon-button" onClick={() => { setEditing(product); setProductForm({ name: product.name, sku: product.sku || '', category: product.category, price: product.price, stock: product.stock }); setModal('product'); }} title="Edit product" aria-label="Edit product"><Pencil size={15} /></button><button className="icon-button danger-icon" onClick={() => deleteProduct(product)} title="Delete product" aria-label="Delete product"><Trash2 size={15} /></button></div>}</td></tr>
                     ))}
-                  </tbody></table></div> : <Empty icon={Package} title="Your catalogue is ready" text="Add a product to start managing inventory." action={<button className="button primary" onClick={() => setModal('product')}><Plus size={15} /> Add product</button>} />}
+                  </tbody></table></div> : <Empty icon={Package} title="Your catalogue is ready" text="Add a product to start managing inventory." action={<button className="button primary" onClick={() => {
+                    if (!categories.length) setPage('Categories');
+                    else { setProductForm({ name: '', sku: '', category: categories[0].name, price: '', stock: '' }); setModal('product'); }
+                  }}>{categories.length ? <><Plus size={15} /> Add product</> : <><Tag size={15} /> Recover categories</>}</button>} />}
                 </section>
               )}
 
@@ -777,7 +884,18 @@ export default function App() {
                         </table>
                       </div>
                     ) : (
-                      <Empty icon={Tag} title="No categories yet" text="Create a category to organize products and orders." action={isAdmin && <button className="button primary" onClick={() => { setCategoryEditing(null); setCategoryForm({ name: '' }); setModal('category'); }}><Plus size={15} /> Add category</button>} />
+                      <Empty icon={Tag} title="No categories yet"
+                        text="Recover names from this account’s existing products and orders. This does not change those records."
+                        action={<div className="empty-actions">
+                          <button className="button secondary" onClick={() => recoverCategories(false)} disabled={categoryRecoveryBusy}>
+                            <RefreshCw size={15} /> {categoryRecoveryBusy ? 'Recovering…' : 'Recover from existing records'}
+                          </button>
+                          {starterCategoriesAvailable && <button className="button secondary" onClick={() => recoverCategories(true)} disabled={categoryRecoveryBusy}>
+                            Add starter categories
+                          </button>}
+                          {isAdmin && <button className="button primary" onClick={() => { setCategoryEditing(null); setCategoryForm({ name: '' }); setModal('category'); }}><Plus size={15} /> Add category</button>}
+                        </div>}
+                      />
                     )}
                   </section>
                   <section className="panel full-panel">
@@ -814,6 +932,7 @@ export default function App() {
                     {isAdmin
                       ? <ImportCard icon={Tag} title="Categories" desc="Create account-owned categories for products and orders." onClick={() => openImport('categories')} />
                       : <ImportCard icon={Tag} title="Categories" desc="Category imports require an administrator account." disabled />}
+                    <ImportCard icon={Users} title="Customers" desc="Customer name with optional email and address. Profiles only; no orders are created." onClick={() => openImport('customers')} />
                     <ImportCard icon={ShoppingBag} title="Orders" desc="Customer name, existing category and order amount." onClick={() => openImport('orders')} />
                   </div>
                 </section>
@@ -881,11 +1000,14 @@ export default function App() {
               {importPreview.canImport && <p className="import-ready">All rows are valid. Importing will save all {importPreview.validRows} records in one transaction.</p>}
             </div>}
           </> : modal === 'order' ? <>
-            <label>Customer name<input value={orderForm.customerName} onChange={event => setOrderForm({ ...orderForm, customerName: event.target.value })} placeholder="Enter customer name" required minLength="2" /></label>
+            <label>Customer name<input list="real-customer-options" value={orderForm.customerName} onChange={event => setOrderForm({ ...orderForm, customerName: event.target.value })} placeholder="Select or enter a customer name" required minLength="2" maxLength="120" />
+              <datalist id="real-customer-options">{customers.filter(customer => !customer.demoData).map(customer => <option key={customer.id} value={customer.name} />)}</datalist>
+            </label>
             <label>Category<select value={orderForm.category} onChange={event => setOrderForm({ ...orderForm, category: event.target.value })} required>
               <option value="" disabled>Select a category</option>{categories.map(category => <option key={category.id} value={category.name}>{category.name}</option>)}
             </select></label>
-            <label>Order amount (₹)<input type="number" min="1" step="0.01" value={orderForm.amount} onChange={event => setOrderForm({ ...orderForm, amount: event.target.value })} required /></label>
+            <label>Order date<input type="date" value={orderForm.orderDate || localToday()} max={localToday()} onChange={event => setOrderForm({ ...orderForm, orderDate: event.target.value })} required /></label>
+            <label>Order amount (₹)<input type="number" min="1" max="9999999999.99" step="0.01" value={orderForm.amount} onChange={event => setOrderForm({ ...orderForm, amount: event.target.value })} required /></label>
             <label>Order status<select value={orderForm.status} onChange={event => setOrderForm({ ...orderForm, status: event.target.value })}>
               <option>PENDING</option><option>PROCESSING</option><option>COMPLETED</option><option>CANCELLED</option><option>REFUNDED</option>
             </select></label>
@@ -941,7 +1063,7 @@ function pageDescription(page, emptyWorkspace) {
     Customers: 'Understand the people buying from your store.',
     Analytics: 'Explore revenue and category performance.',
     Categories: 'See how sales are distributed across categories.',
-    Reports: 'Export reports or import products, categories and orders from CSV.',
+    Reports: 'Export reports or import products, categories, customers and orders from CSV.',
     Settings: 'Manage account and workspace preferences.',
     Account: 'Manage your authenticated profile and security.',
     Notifications: 'Stay up to date with store activity.'

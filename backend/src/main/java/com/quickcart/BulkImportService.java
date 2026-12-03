@@ -19,26 +19,35 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 @Service
 public class BulkImportService {
     private static final long MAX_FILE_BYTES = 5L * 1024 * 1024;
     private static final int MAX_ROWS = 10_000;
     private static final BigDecimal MAX_DECIMAL = new BigDecimal("9999999999.99");
+    private static final Pattern EMAIL_PATTERN = Pattern.compile("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$");
 
     public enum ImportType {
-        PRODUCTS(List.of("name", "sku", "category", "price", "stock")),
-        CATEGORIES(List.of("name")),
-        ORDERS(List.of("customerName", "category", "amount"));
+        PRODUCTS(List.of("name", "sku", "category", "price", "stock"), List.of("name", "sku", "category", "price", "stock")),
+        CATEGORIES(List.of("name"), List.of("name")),
+        ORDERS(List.of("customerName", "category", "amount"), List.of("customerName", "category", "amount")),
+        CUSTOMERS(List.of("name", "email", "address"), List.of("name"));
 
         private final List<String> headers;
+        private final List<String> requiredHeaders;
 
-        ImportType(List<String> headers) {
+        ImportType(List<String> headers, List<String> requiredHeaders) {
             this.headers = headers;
+            this.requiredHeaders = requiredHeaders;
         }
 
         public List<String> headers() {
             return headers;
+        }
+
+        public List<String> requiredHeaders() {
+            return requiredHeaders;
         }
 
         public static ImportType fromPath(String value) {
@@ -46,7 +55,7 @@ public class BulkImportService {
                 return valueOf(value.toUpperCase(Locale.ROOT));
             } catch (IllegalArgumentException exception) {
                 throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
-                        "Import type must be products, categories or orders");
+                        "Import type must be products, categories, customers or orders");
             }
         }
     }
@@ -92,6 +101,7 @@ public class BulkImportService {
         switch (type) {
             case CATEGORIES -> categories.saveAll(analysis.categories());
             case PRODUCTS -> products.saveAll(analysis.products());
+            case CUSTOMERS -> customers.saveAll(analysis.customers());
             case ORDERS -> {
                 Map<String, CustomerEntity> customerCache = new HashMap<>();
                 for (OrderEntity order : analysis.orders()) {
@@ -121,7 +131,7 @@ public class BulkImportService {
         List<String> fileErrors = validateHeaders(records.get(0), type);
         if (!fileErrors.isEmpty()) {
             return new Analysis(new Preview(type.name().toLowerCase(Locale.ROOT), 0, 0, 0,
-                    false, fileErrors, List.of()), List.of(), List.of(), List.of());
+                    false, fileErrors, List.of()), List.of(), List.of(), List.of(), List.of());
         }
 
         Map<String, Integer> headerIndexes = headerIndexes(records.get(0));
@@ -135,14 +145,22 @@ public class BulkImportService {
         if (dataRecords.isEmpty()) {
             return new Analysis(new Preview(type.name().toLowerCase(Locale.ROOT), 0, 0, 0,
                     false, List.of("CSV must contain at least one data row"), List.of()),
-                    List.of(), List.of(), List.of());
+                    List.of(), List.of(), List.of(), List.of());
         }
 
         Map<String, String> categoryNames = new HashMap<>();
         categories.findAllByOwnerOrderByNameAsc(owner).forEach(category ->
                 categoryNames.put(normalize(category.getName()), category.getName()));
         Set<String> existingCategoryNames = new HashSet<>(categoryNames.keySet());
+        Set<String> existingCustomerNames = new HashSet<>();
+        if (type == ImportType.CUSTOMERS) {
+            customers.findAllByOwnerAndDemoDataOrderByNameAsc(owner, false).stream()
+                    .map(CustomerEntity::getName)
+                    .map(BulkImportService::normalize)
+                    .forEach(existingCustomerNames::add);
+        }
         Set<String> seenNames = new HashSet<>();
+        Set<String> seenCustomerNames = new HashSet<>();
         Set<String> existingSkus = new HashSet<>();
         if (type == ImportType.PRODUCTS) {
             for (boolean demoData : List.of(false, true)) {
@@ -155,6 +173,7 @@ public class BulkImportService {
         Set<String> seenOrders = new HashSet<>();
         List<ProductEntity> productRows = new ArrayList<>();
         List<CategoryEntity> categoryRows = new ArrayList<>();
+        List<CustomerEntity> customerRows = new ArrayList<>();
         List<OrderEntity> orderRows = new ArrayList<>();
         List<RowResult> rowResults = new ArrayList<>();
         int validCount = 0;
@@ -164,7 +183,7 @@ public class BulkImportService {
             List<String> errors = new ArrayList<>();
             int expectedColumns = type == ImportType.ORDERS
                     ? (headerIndexes.containsKey("status") ? 4 : 3)
-                    : type.headers().size();
+                    : type == ImportType.CUSTOMERS ? headerIndexes.size() : type.headers().size();
             if (record.fields().size() != expectedColumns) {
                 errors.add("Expected " + expectedColumns + " columns but found " + record.fields().size());
             }
@@ -197,6 +216,28 @@ public class BulkImportService {
                     if (errors.isEmpty()) {
                         productRows.add(new ProductEntity(name, sku.isEmpty() ? null : sku, category,
                                 price, stock, owner, false));
+                    }
+                }
+                case CUSTOMERS -> {
+                    String name = required(values, "name", errors);
+                    length(name, "name", 120, errors);
+                    String email = values.get("email");
+                    String address = values.get("address");
+                    length(email, "email", 254, errors);
+                    length(address, "address", 500, errors);
+                    if (!email.isBlank() && !EMAIL_PATTERN.matcher(email).matches()) {
+                        errors.add("email must be a valid email address");
+                    }
+                    String customerKey = normalize(name);
+                    if (!customerKey.isEmpty()) {
+                        if (!seenCustomerNames.add(customerKey)) {
+                            errors.add("Customer is duplicated in this file");
+                        } else if (existingCustomerNames.contains(customerKey)) {
+                            errors.add("Customer already exists");
+                        }
+                    }
+                    if (errors.isEmpty()) {
+                        customerRows.add(new CustomerEntity(name, email, address, owner));
                     }
                 }
                 case ORDERS -> {
@@ -234,7 +275,7 @@ public class BulkImportService {
         int invalidCount = rowResults.size() - validCount;
         Preview preview = new Preview(type.name().toLowerCase(Locale.ROOT), rowResults.size(), validCount,
                 invalidCount, invalidCount == 0, List.of(), List.copyOf(rowResults));
-        return new Analysis(preview, productRows, categoryRows, orderRows);
+        return new Analysis(preview, productRows, categoryRows, customerRows, orderRows);
     }
 
     private String readCsv(MultipartFile file) {
@@ -272,7 +313,7 @@ public class BulkImportService {
                 errors.add("Unexpected column header: " + name);
             }
         }
-        for (String required : type.headers()) {
+        for (String required : type.requiredHeaders()) {
             if (!found.contains(normalize(required))) errors.add("Missing required column: " + required);
         }
         return errors;
@@ -291,8 +332,8 @@ public class BulkImportService {
     private Map<String, String> values(List<String> fields, Map<String, Integer> indexes, ImportType type) {
         Map<String, String> values = new LinkedHashMap<>();
         for (String header : type.headers()) {
-            int index = indexes.get(normalize(header));
-            values.put(header, index < fields.size() ? fields.get(index).trim() : "");
+            Integer index = indexes.get(normalize(header));
+            values.put(header, index != null && index < fields.size() ? fields.get(index).trim() : "");
         }
         if (type == ImportType.ORDERS && indexes.containsKey("status")) {
             int statusIndex = indexes.get("status");
@@ -353,5 +394,6 @@ public class BulkImportService {
     }
 
     private record Analysis(Preview preview, List<ProductEntity> products,
-                            List<CategoryEntity> categories, List<OrderEntity> orders) {}
+                            List<CategoryEntity> categories, List<CustomerEntity> customers,
+                            List<OrderEntity> orders) {}
 }
