@@ -1,13 +1,31 @@
 package com.quickcart;
 
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Modifying;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 import java.util.List;
 import java.util.Optional;
 
 public interface CustomerRepository extends JpaRepository<CustomerEntity, Long> {
-    List<CustomerEntity> findAllByOwnerOrderByNameAsc(UserEntity owner);
+    List<CustomerEntity> findAllByOwnerAndDemoDataOrderByNameAsc(UserEntity owner, boolean demoData);
     Optional<CustomerEntity> findByIdAndOwner(Long id, UserEntity owner);
-    Optional<CustomerEntity> findByOwnerAndNameIgnoreCase(UserEntity owner, String name);
-    boolean existsByOwnerAndNameIgnoreCase(UserEntity owner, String name);
-    boolean existsByOwnerAndNameIgnoreCaseAndIdNot(UserEntity owner, String name, Long id);
+    Optional<CustomerEntity> findByOwnerAndNameIgnoreCaseAndDemoData(UserEntity owner, String name, boolean demoData);
+    boolean existsByOwnerAndNameIgnoreCaseAndDemoData(UserEntity owner, String name, boolean demoData);
+    boolean existsByOwnerAndNameIgnoreCaseAndDemoDataAndIdNot(
+            UserEntity owner, String name, boolean demoData, Long id);
+
+    @Modifying
+    @Query(value = """
+            DELETE FROM customers c
+            WHERE c.owner_id = :ownerId
+              AND c.demo_data = TRUE
+              AND NOT EXISTS (
+                  SELECT 1 FROM orders o
+                  WHERE o.customer_id = c.id
+                    AND o.owner_id = :ownerId
+                    AND o.demo_data = FALSE
+              )
+            """, nativeQuery = true)
+    int deleteDemoProfilesWithoutRealOrders(@Param("ownerId") Long ownerId);
 }

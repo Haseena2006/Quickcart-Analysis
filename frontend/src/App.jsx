@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, Pie, PieChart,
   ResponsiveContainer, Tooltip, XAxis, YAxis
@@ -42,6 +42,8 @@ export default function App() {
   const [products, setProducts] = useState([]);
   const [categories, setCategories] = useState([]);
   const [customers, setCustomers] = useState([]);
+  const [customerLoadState, setCustomerLoadState] = useState({ mode: null, status: 'loading' });
+  const refreshRequestId = useRef(0);
   const [loading, setLoading] = useState(false);
   const [live, setLive] = useState(false);
   const [toast, setToast] = useState('');
@@ -91,6 +93,7 @@ export default function App() {
     setProducts([]);
     setCategories([]);
     setCustomers([]);
+    setCustomerLoadState({ mode: true, status: 'loading' });
     setNotifications([]);
     setSearch('');
     setStatusFilter('All');
@@ -101,31 +104,43 @@ export default function App() {
   }, []);
 
   const refresh = useCallback(async (silent = false) => {
-    if (!silent) setLoading(true);
+    const requestId = ++refreshRequestId.current;
+    if (!silent) {
+      setLoading(true);
+      setCustomerLoadState({ mode: demoMode, status: 'loading' });
+    }
     try {
       const params = { demo: demoMode, from: dateFrom || undefined, to: dateTo || undefined };
-      const [summary, orderResponse, productResponse, customerResponse, categoryResponse, profileResponse] = await Promise.all([
+      const [summary, orderResponse, productResponse, categoryResponse, profileResponse] = await Promise.all([
         api.get('/dashboard/overview', { params }),
         api.get('/orders', { params: { demo: demoMode } }),
         api.get('/products', { params: { demo: demoMode } }),
-        api.get('/customers', { params: { demo: demoMode } }),
         api.get('/categories'),
-        api.get('/customer-profiles')
+        api.get('/customer-profiles', { params: { demo: demoMode } })
       ]);
+      if (requestId !== refreshRequestId.current) return false;
       setOverview(summary.data);
       setOrders(Array.isArray(orderResponse.data) ? orderResponse.data : []);
       setProducts(Array.isArray(productResponse.data) ? productResponse.data : []);
-      setCustomers(Array.isArray(profileResponse.data) ? profileResponse.data : (Array.isArray(customerResponse.data) ? customerResponse.data : []));
+      setCustomers(Array.isArray(profileResponse.data) ? profileResponse.data : []);
       setCategories(Array.isArray(categoryResponse.data) ? categoryResponse.data : []);
+      setCustomerLoadState({ mode: demoMode, status: 'ready' });
       return true;
     } catch (error) {
+      if (requestId !== refreshRequestId.current) return false;
+      setCustomerLoadState({ mode: demoMode, status: 'error' });
       if (error.response?.status === 401) logout();
       else if (!silent) notify(error.response?.data?.message || 'Could not load workspace data');
       return false;
     } finally {
-      if (!silent) setLoading(false);
+      if (requestId === refreshRequestId.current) setLoading(false);
     }
   }, [demoMode, dateFrom, dateTo, logout, notify]);
+
+  useEffect(() => {
+    setCustomers([]);
+    setCustomerLoadState({ mode: demoMode, status: 'loading' });
+  }, [demoMode]);
 
   useEffect(() => {
     const handleUnauthorized = () => logout();
@@ -402,6 +417,7 @@ export default function App() {
   const pageSize = 10;
   const pageOrders = filteredOrders.slice(orderPage * pageSize, (orderPage + 1) * pageSize);
   const hasDemoData = Boolean(overview?.hasDemoData);
+  const customersReady = customerLoadState.mode === demoMode && customerLoadState.status === 'ready';
   const isAdmin = user?.role === 'ADMIN';
 
   function exportCsv(rows, filename) {
@@ -699,7 +715,37 @@ export default function App() {
                 </section>
               )}
 
-              {page === 'Customers' && <section className="panel full-panel"><div className="toolbar"><div className="filter-search"><Search size={16} /><input value={search} onChange={event => setSearch(event.target.value)} placeholder="Search customers" /></div><button className="button secondary" onClick={() => exportCsv(customers, 'quickcart-customers.csv')}><Download size={15} /> Export CSV</button><button className="button primary" onClick={() => { setCustomerEditing(null); setCustomerForm({ name: '', email: '', address: '' }); setModal('customer'); }}><Plus size={15} /> Add customer</button></div>{customers.length ? <CustomerTable customers={customers.filter(customer => customer.name.toLowerCase().includes(search.toLowerCase()))} onEdit={customer => { setCustomerEditing(customer); setCustomerForm({ name: customer.name || '', email: customer.email || '', address: customer.address || '' }); setModal('customer'); }} onDelete={deleteCustomer} /> : <Empty icon={Users} title="No customers yet" text="Add a customer or record an order to create a customer profile." />}</section>}
+              {page === 'Customers' && (
+                <section className="panel full-panel">
+                  <div className="toolbar">
+                    <div className="filter-search"><Search size={16} /><input value={search} onChange={event => setSearch(event.target.value)} placeholder="Search customers" /></div>
+                    <button className="button secondary" disabled={!customersReady} onClick={() => exportCsv(customers, 'quickcart-customers.csv')}><Download size={15} /> Export CSV</button>
+                    {!demoMode && <button className="button primary" onClick={() => { setCustomerEditing(null); setCustomerForm({ name: '', email: '', address: '' }); setModal('customer'); }}><Plus size={15} /> Add customer</button>}
+                  </div>
+                  {!customersReady ? customerLoadState.mode === demoMode && customerLoadState.status === 'error' ? (
+                    <div className="loading-state" role="alert">
+                      <p>Could not load customers for the selected data source.</p>
+                      <button className="button secondary" onClick={() => refresh()}><RefreshCw size={15} /> Retry</button>
+                    </div>
+                  ) : (
+                    <div className="loading-state" role="status"><span className="spinner" /> Loading customers…</div>
+                  ) : customers.length ? (
+                    <CustomerTable
+                      customers={customers.filter(customer => customer.name.toLowerCase().includes(search.toLowerCase()))}
+                      canManage={!demoMode}
+                      onEdit={customer => { setCustomerEditing(customer); setCustomerForm({ name: customer.name || '', email: customer.email || '', address: customer.address || '' }); setModal('customer'); }}
+                      onDelete={deleteCustomer}
+                    />
+                  ) : (
+                    <Empty
+                      icon={Users}
+                      title={demoMode ? 'No demo customers' : 'No customers yet'}
+                      text={demoMode ? 'Demo customer profiles appear when demo data is loaded.' : 'Add a customer or record an order to create a customer profile.'}
+                      action={!demoMode && <button className="button primary" onClick={() => { setCustomerEditing(null); setCustomerForm({ name: '', email: '', address: '' }); setModal('customer'); }}><Plus size={15} /> Add customer</button>}
+                    />
+                  )}
+                </section>
+              )}
 
               {page === 'Analytics' && <><div className="metric-grid three"><Metric icon={TrendingUp} label="Revenue" value={money(totalRevenue)} hint="Selected data view" tint="violet" /><Metric icon={ShoppingBag} label="Orders" value={totalOrders} hint="Selected data view" tint="blue" /><Metric icon={Activity} label="Average order value" value={money(averageOrder)} hint="Revenue divided by orders" tint="teal" /></div><div className="chart-grid"><section className="panel"><PanelTitle title="Sales trend" desc="Revenue by recorded date" /><div className="chart-area tall">{dailyData.length ? <SalesChart data={dailyData} /> : <Empty icon={BarChart3} title="Not enough data" text="Revenue charts appear after an order is recorded." />}</div></section><section className="panel"><PanelTitle title="Category performance" desc="Revenue grouped by category" /><CategoryBreakdown categories={categoryData} totalRevenue={totalRevenue} /></section></div></>}
 
@@ -986,8 +1032,8 @@ function DetailField({ label, value, highlight = false }) {
   return <div className={`order-detail-field ${highlight ? 'highlight' : ''}`}><span>{label}</span><strong>{value || '—'}</strong></div>;
 }
 
-function CustomerTable({ customers, onEdit, onDelete }) {
-  return customers.length ? <div className="table-scroll"><table><thead><tr><th>CUSTOMER</th><th>ORDERS</th><th>TOTAL SPENT</th><th>LAST ORDER</th><th>SEGMENT</th><th /></tr></thead><tbody>{customers.map(customer => <tr key={customer.id || customer.name}><td><div className="customer-cell"><div className="avatar pale">{customer.name.slice(0, 1).toUpperCase()}</div><div><strong>{customer.name}</strong>{customer.email && <small>{customer.email}</small>}</div></div></td><td>{customer.orders}</td><td className="amount">{money(customer.spent)}</td><td>{dateFmt(customer.last)}</td><td><span className="status-badge good">{customer.orders > 3 ? 'Returning' : 'Customer'}</span></td><td><div className="row-actions">{customer.id && <><button className="icon-button" onClick={() => onEdit(customer)} title="Edit customer"><Pencil size={15} /></button><button className="icon-button danger-icon" onClick={() => onDelete(customer)} title="Delete customer"><Trash2 size={15} /></button></>}</div></td></tr>)}</tbody></table></div> : <Empty icon={Users} title="No customers found" text="Customers are summarized from saved orders." />;
+function CustomerTable({ customers, canManage, onEdit, onDelete }) {
+  return customers.length ? <div className="table-scroll"><table><thead><tr><th>CUSTOMER</th><th>ORDERS</th><th>TOTAL SPENT</th><th>LAST ORDER</th><th>SEGMENT</th>{canManage && <th />}</tr></thead><tbody>{customers.map(customer => <tr key={customer.id}><td><div className="customer-cell"><div className="avatar pale">{customer.name.slice(0, 1).toUpperCase()}</div><div><strong>{customer.name}</strong>{customer.email && <small>{customer.email}</small>}</div></div></td><td>{customer.orders}</td><td className="amount">{money(customer.spent)}</td><td>{dateFmt(customer.last)}</td><td><span className="status-badge good">{customer.orders > 3 ? 'Returning' : 'Customer'}</span></td>{canManage && <td><div className="row-actions"><button className="icon-button" onClick={() => onEdit(customer)} title="Edit customer"><Pencil size={15} /></button><button className="icon-button danger-icon" onClick={() => onDelete(customer)} title="Delete customer"><Trash2 size={15} /></button></div></td>}</tr>)}</tbody></table></div> : <Empty icon={Users} title="No customers found" text="No matching customer profiles in this data view." />;
 }
 
 function ReportCard({ icon: Icon, title, desc, onClick }) {

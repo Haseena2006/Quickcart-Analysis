@@ -19,5 +19,7 @@ public class OrderEntity {
   customerName=n;category=c;amount=a;this.status=status;this.owner=owner;this.customer=customer;this.demoData=demoData;
  }
  public void updateStatus(String status){this.status=status;}
+ public CustomerEntity getCustomer(){return customer;}
+ public void setCustomer(CustomerEntity customer){this.customer=customer;}
  public Long getId(){return id;} public String getCustomerName(){return customerName;} public String getCategory(){return category;} public BigDecimal getAmount(){return amount;} public LocalDateTime getCreatedAt(){return createdAt;} public String getStatus(){return status;} public boolean isDemoData(){return Boolean.TRUE.equals(demoData);}
 }

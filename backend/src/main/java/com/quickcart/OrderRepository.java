@@ -6,6 +6,9 @@ import java.util.List;
 import java.util.Optional;
 public interface OrderRepository extends JpaRepository<OrderEntity,Long>{
  List<OrderEntity> findAllByOwnerAndDemoDataOrderByCreatedAtDesc(UserEntity owner,Boolean demoData);
+ List<OrderEntity> findAllByOwnerAndCustomerAndDemoDataOrderByCreatedAtDesc(
+         UserEntity owner, CustomerEntity customer, Boolean demoData);
+ long countByOwnerAndCustomer(UserEntity owner, CustomerEntity customer);
  Optional<OrderEntity> findByIdAndOwnerAndDemoData(Long id,UserEntity owner,Boolean demoData);
  @Query("select count(o) from OrderEntity o where o.owner = :owner and lower(trim(o.category)) = lower(:category)")
  long countByOwnerAndCategoryIgnoreCase(UserEntity owner, String category);

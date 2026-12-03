@@ -13,6 +13,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -88,6 +90,37 @@ class BulkImportServiceTest {
                 () -> imports.importCsv(BulkImportService.ImportType.PRODUCTS, file, owner));
 
         verify(products, never()).saveAll(anyList());
+    }
+
+    @Test
+    void orderImportCreatesAndAssociatesRealCustomerProfiles() {
+        when(categories.findAllByOwnerOrderByNameAsc(owner))
+                .thenReturn(List.of(new CategoryEntity("Electronics", owner)));
+        when(customers.findByOwnerAndNameIgnoreCaseAndDemoData(owner, "Alex", false))
+                .thenReturn(java.util.Optional.empty());
+        when(customers.save(any(CustomerEntity.class))).thenAnswer(invocation -> invocation.getArgument(0));
+        var file = csv("customerName,category,amount\nAlex,Electronics,25.00\n");
+
+        var result = imports.importCsv(BulkImportService.ImportType.ORDERS, file, owner);
+
+        assertEquals(1, result.importedCount());
+        verify(customers).save(argThat(customer -> !customer.isDemoData()));
+        verify(orders).saveAll(argThat(rows -> {
+            OrderEntity order = rows.iterator().next();
+            return order.getCustomer() != null && !order.getCustomer().isDemoData();
+        }));
+    }
+
+    @Test
+    void orderPreviewDoesNotCreateCustomerProfilesAsASideEffect() {
+        when(categories.findAllByOwnerOrderByNameAsc(owner))
+                .thenReturn(List.of(new CategoryEntity("Electronics", owner)));
+
+        var preview = imports.preview(BulkImportService.ImportType.ORDERS, csv(
+                "customerName,category,amount\nAlex,Electronics,25.00\n"), owner);
+
+        assertEquals(1, preview.validRows());
+        verify(customers, never()).save(any(CustomerEntity.class));
     }
 
     @Test

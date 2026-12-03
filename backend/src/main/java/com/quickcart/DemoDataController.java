@@ -19,13 +19,15 @@ public class DemoDataController {
     private final OrderRepository orders;
     private final ProductRepository products;
     private final CategoryRepository categoryRepository;
+    private final CustomerRepository customers;
 
     public DemoDataController(UserRepository users, OrderRepository orders, ProductRepository products,
-                              CategoryRepository categories) {
+                              CategoryRepository categories, CustomerRepository customers) {
         this.users = users;
         this.orders = orders;
         this.products = products;
         this.categoryRepository = categories;
+        this.customers = customers;
     }
 
     @PostMapping
@@ -48,10 +50,16 @@ public class DemoDataController {
             products.save(new ProductEntity(names[i], "DEMO-" + owner.getId() + "-" + (i + 1),
                     categories[i], prices[i], 20 + i * 5, owner, true));
         }
-        String[] customers = {"Aarav Mehta", "Diya Shah", "Kabir Nair", "Mira Rao", "Ishaan Kapoor", "Anaya Das"};
+        String[] customerNames = {"Aarav Mehta", "Diya Shah", "Kabir Nair", "Mira Rao", "Ishaan Kapoor", "Anaya Das"};
+        List<CustomerEntity> demoCustomers = Arrays.stream(customerNames)
+                .map(name -> this.customers.findByOwnerAndNameIgnoreCaseAndDemoData(owner, name, true)
+                        .orElseGet(() -> this.customers.save(new CustomerEntity(name, null, null, owner, true))))
+                .toList();
         for (int i = 0; i < 12; i++) {
-            orders.save(new OrderEntity(customers[i % customers.length], categories[i % categories.length],
-                    new BigDecimal(799 + (i * 371) % 4200), owner, true));
+            int customerIndex = i % demoCustomers.size();
+            orders.save(new OrderEntity(demoCustomers.get(customerIndex).getName(), categories[i % categories.length],
+                    new BigDecimal(799 + (i * 371) % 4200), "COMPLETED", owner,
+                    demoCustomers.get(customerIndex), true));
         }
         return result(owner, false);
     }
@@ -63,6 +71,7 @@ public class DemoDataController {
         UserEntity owner = currentUser(principal);
         orders.deleteAllByOwnerAndDemoData(owner, true);
         products.deleteAllByOwnerAndDemoData(owner, true);
+        customers.deleteDemoProfilesWithoutRealOrders(owner.getId());
     }
 
     private Map<String, Object> result(UserEntity owner, boolean alreadyLoaded) {
