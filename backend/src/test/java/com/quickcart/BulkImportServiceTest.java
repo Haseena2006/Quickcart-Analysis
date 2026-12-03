@@ -22,6 +22,7 @@ class BulkImportServiceTest {
     @Mock private ProductRepository products;
     @Mock private CategoryRepository categories;
     @Mock private OrderRepository orders;
+    @Mock private CustomerRepository customers;
     @InjectMocks private BulkImportService imports;
 
     private final UserEntity owner = new UserEntity("Store owner", "owner@example.com", "password");

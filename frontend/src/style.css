@@ -124,3 +124,5 @@
   .import-error-row{flex-direction:column;gap:3px}
   .import-dialog .dialog-actions{bottom:-19px}
 }
+.dialog textarea{min-height:82px;resize:vertical;border:1px solid #e6e8ef;border-radius:8px;padding:10px 11px;outline:0;font-size:11px;color:#34394d;background:#fff}
+.customer-cell small{display:block;color:#9ba1b0;font-size:9px;margin-top:3px}

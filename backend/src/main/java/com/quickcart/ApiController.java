@@ -28,6 +28,7 @@ public class ApiController {
     private final OrderRepository orders;
     private final ProductRepository products;
     private final CategoryRepository categories;
+    private final CustomerRepository customerProfiles;
     private final JdbcTemplate jdbcTemplate;
     private final PasswordEncoder encoder;
     private final SecretKey key;
@@ -35,12 +36,13 @@ public class ApiController {
     private final Map<Long, CopyOnWriteArrayList<SseEmitter>> clients = new ConcurrentHashMap<>();
 
     public ApiController(UserRepository users, OrderRepository orders, ProductRepository products,
-                         CategoryRepository categories, JdbcTemplate jdbcTemplate,
+                         CategoryRepository categories, CustomerRepository customerProfiles, JdbcTemplate jdbcTemplate,
                          PasswordEncoder encoder, SecretKey key, @Value("${app.jwt.expiration-ms}") long expiry) {
         this.users = users;
         this.orders = orders;
         this.products = products;
         this.categories = categories;
+        this.customerProfiles = customerProfiles;
         this.jdbcTemplate = jdbcTemplate;
         this.encoder = encoder;
         this.key = key;
@@ -56,7 +58,8 @@ public class ApiController {
                                  @NotBlank @Size(min = 8, max = 72) String newPassword) {}
     public record NewOrder(@NotBlank @Size(max = 120) String customerName,
                            @NotBlank @Size(max = 80) String category,
-                           @NotNull @DecimalMin("1.00") BigDecimal amount) {}
+                           @NotNull @DecimalMin("1.00") BigDecimal amount,
+                           @Size(max = 20) String status) {}
 
     @GetMapping("/api/health")
     public Map<String, String> health() {
@@ -126,11 +129,26 @@ public class ApiController {
                 .filter(order -> start == null || !order.getCreatedAt().isBefore(start))
                 .filter(order -> end == null || order.getCreatedAt().isBefore(end))
                 .toList();
-        BigDecimal revenue = selected.stream().map(OrderEntity::getAmount).reduce(BigDecimal.ZERO, BigDecimal::add);
-        Map<String, BigDecimal> categories = selected.stream().collect(Collectors.groupingBy(
+        Set<String> revenueStatuses = Set.of("COMPLETED", "PROCESSING", "PENDING");
+        BigDecimal revenue = selected.stream()
+                .filter(order -> revenueStatuses.contains(order.getStatus().toUpperCase(Locale.ROOT)))
+                .map(OrderEntity::getAmount).reduce(BigDecimal.ZERO, BigDecimal::add);
+        long completed = selected.stream().filter(order -> "COMPLETED".equalsIgnoreCase(order.getStatus())).count();
+        long pending = selected.stream().filter(order -> "PENDING".equalsIgnoreCase(order.getStatus())).count();
+        long processing = selected.stream().filter(order -> "PROCESSING".equalsIgnoreCase(order.getStatus())).count();
+        long cancelled = selected.stream().filter(order -> "CANCELLED".equalsIgnoreCase(order.getStatus())).count();
+        long refunded = selected.stream().filter(order -> "REFUNDED".equalsIgnoreCase(order.getStatus())).count();
+        long lowStock = products.findAllByOwnerAndDemoDataOrderByIdDesc(owner, demo).stream()
+                .filter(product -> product.getStock() > 0 && product.getStock() <= 5).count();
+        long outOfStock = products.findAllByOwnerAndDemoDataOrderByIdDesc(owner, demo).stream()
+                .filter(product -> product.getStock() == 0).count();
+        List<OrderEntity> revenueOrders = selected.stream()
+                .filter(order -> Set.of("COMPLETED", "PROCESSING", "PENDING")
+                        .contains(order.getStatus().toUpperCase(Locale.ROOT))).toList();
+        Map<String, BigDecimal> categoryRevenue = revenueOrders.stream().collect(Collectors.groupingBy(
                 OrderEntity::getCategory,
                 Collectors.mapping(OrderEntity::getAmount, Collectors.reducing(BigDecimal.ZERO, BigDecimal::add))));
-        Map<LocalDate, BigDecimal> days = selected.stream().collect(Collectors.groupingBy(
+        Map<LocalDate, BigDecimal> days = revenueOrders.stream().collect(Collectors.groupingBy(
                 order -> order.getCreatedAt().toLocalDate(), TreeMap::new,
                 Collectors.mapping(OrderEntity::getAmount, Collectors.reducing(BigDecimal.ZERO, BigDecimal::add))));
         long productCount = products.countByOwnerAndDemoData(owner, demo);
@@ -141,10 +159,18 @@ public class ApiController {
                 : revenue.divide(BigDecimal.valueOf(selected.size()), 2, RoundingMode.HALF_UP));
         response.put("totalCustomers", selected.stream().map(OrderEntity::getCustomerName).distinct().count());
         response.put("totalProducts", productCount);
+        response.put("totalCategories", categories.countByOwner(owner));
+        response.put("completedOrders", completed);
+        response.put("pendingOrders", pending);
+        response.put("processingOrders", processing);
+        response.put("cancelledOrders", cancelled);
+        response.put("refundedOrders", refunded);
+        response.put("lowStockProducts", lowStock);
+        response.put("outOfStockProducts", outOfStock);
         response.put("demoData", demo);
         response.put("hasDemoData", orders.countByOwnerAndDemoData(owner, true) > 0
                 || products.countByOwnerAndDemoData(owner, true) > 0);
-        response.put("categoryRevenue", categories.entrySet().stream()
+        response.put("categoryRevenue", categoryRevenue.entrySet().stream()
                 .map(entry -> Map.of("category", entry.getKey(), "revenue", entry.getValue())).toList());
         response.put("dailyRevenue", days.entrySet().stream()
                 .map(entry -> Map.of("date", entry.getKey().toString(), "revenue", entry.getValue())).toList());
@@ -190,10 +216,36 @@ public class ApiController {
                 .map(CategoryEntity::getName)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.BAD_REQUEST,
                         "Select a category belonging to this account"));
-        OrderEntity saved = orders.save(new OrderEntity(request.customerName().trim(), category,
-                request.amount(), owner, false));
+        String status = normalizeOrderStatus(request.status());
+        String customerName = request.customerName().trim();
+        CustomerEntity customer = customerProfiles.findByOwnerAndNameIgnoreCase(owner, customerName)
+                .orElseGet(() -> customerProfiles.save(new CustomerEntity(customerName, null, null, owner)));
+        OrderEntity saved = orders.save(new OrderEntity(customerName, category,
+                request.amount(), status, owner, customer, false));
         notifyOrderCreated(owner.getId());
         return orderView(saved);
+    }
+
+    public record OrderStatusUpdate(@NotBlank @Size(max = 20) String status) {}
+
+    @PutMapping("/api/orders/{id}/status")
+    public Map<String, Object> updateOrderStatus(@PathVariable Long id,
+                                                  @Valid @RequestBody OrderStatusUpdate request,
+                                                  Principal principal) {
+        UserEntity owner = currentUser(principal);
+        OrderEntity order = orders.findByIdAndOwnerAndDemoData(id, owner, false)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Order not found"));
+        order.updateStatus(normalizeOrderStatus(request.status()));
+        return orderView(orders.save(order));
+    }
+
+    private String normalizeOrderStatus(String status) {
+        String normalized = status == null || status.isBlank() ? "COMPLETED" : status.trim().toUpperCase(Locale.ROOT);
+        if (!Set.of("PENDING", "PROCESSING", "COMPLETED", "CANCELLED", "REFUNDED").contains(normalized)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    "Status must be PENDING, PROCESSING, COMPLETED, CANCELLED or REFUNDED");
+        }
+        return normalized;
     }
 
     @GetMapping("/api/live/events")

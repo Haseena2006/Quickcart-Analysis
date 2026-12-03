@@ -56,7 +56,9 @@ export default function App() {
   const [editing, setEditing] = useState(null);
   const [categoryEditing, setCategoryEditing] = useState(null);
   const [categoryForm, setCategoryForm] = useState({ name: '' });
-  const [orderForm, setOrderForm] = useState({ customerName: '', category: '', amount: '' });
+  const [customerEditing, setCustomerEditing] = useState(null);
+  const [customerForm, setCustomerForm] = useState({ name: '', email: '', address: '' });
+  const [orderForm, setOrderForm] = useState({ customerName: '', category: '', amount: '', status: 'COMPLETED' });
   const [productForm, setProductForm] = useState({ name: '', sku: '', category: '', price: '', stock: '' });
   const [profileName, setProfileName] = useState('');
   const [currentPassword, setCurrentPassword] = useState('');
@@ -102,17 +104,18 @@ export default function App() {
     if (!silent) setLoading(true);
     try {
       const params = { demo: demoMode, from: dateFrom || undefined, to: dateTo || undefined };
-      const [summary, orderResponse, productResponse, customerResponse, categoryResponse] = await Promise.all([
+      const [summary, orderResponse, productResponse, customerResponse, categoryResponse, profileResponse] = await Promise.all([
         api.get('/dashboard/overview', { params }),
         api.get('/orders', { params: { demo: demoMode } }),
         api.get('/products', { params: { demo: demoMode } }),
         api.get('/customers', { params: { demo: demoMode } }),
-        api.get('/categories')
+        api.get('/categories'),
+        api.get('/customer-profiles')
       ]);
       setOverview(summary.data);
       setOrders(Array.isArray(orderResponse.data) ? orderResponse.data : []);
       setProducts(Array.isArray(productResponse.data) ? productResponse.data : []);
-      setCustomers(Array.isArray(customerResponse.data) ? customerResponse.data : []);
+      setCustomers(Array.isArray(profileResponse.data) ? profileResponse.data : (Array.isArray(customerResponse.data) ? customerResponse.data : []));
       setCategories(Array.isArray(categoryResponse.data) ? categoryResponse.data : []);
       return true;
     } catch (error) {
@@ -206,11 +209,55 @@ export default function App() {
     try {
       await api.post('/orders', { ...orderForm, amount: Number(orderForm.amount) });
       setModal('');
-      setOrderForm({ customerName: '', category: categories[0]?.name || '', amount: '' });
+      setOrderForm({ customerName: '', category: categories[0]?.name || '', amount: '', status: 'COMPLETED' });
       await refresh(true);
       notify('Order created successfully');
     } catch (error) {
       notify(error.response?.data?.message || 'Order could not be created');
+    }
+  }
+
+  async function saveCustomer(event) {
+    event.preventDefault();
+    try {
+      if (customerEditing) await api.put(`/customer-profiles/${customerEditing.id}`, customerForm);
+      else await api.post('/customer-profiles', customerForm);
+      setModal('');
+      setCustomerEditing(null);
+      setCustomerForm({ name: '', email: '', address: '' });
+      await refresh(true);
+      notify(customerEditing ? 'Customer updated' : 'Customer added');
+    } catch (error) {
+      notify(error.response?.data?.message || 'Customer could not be saved');
+    }
+  }
+
+  async function deleteCustomer(customer) {
+    if (customer.orders > 0) {
+      notify('Customers with order history cannot be deleted');
+      return;
+    }
+    if (!window.confirm(`Delete ${customer.name}?`)) return;
+    try {
+      await api.delete(`/customer-profiles/${customer.id}`);
+      await refresh(true);
+      notify('Customer deleted');
+    } catch (error) {
+      notify(error.response?.data?.message || 'Customer could not be deleted');
+    }
+  }
+
+  async function updateOrderStatus(order, status) {
+    if (order.demoData) {
+      notify('Demo order statuses cannot be changed');
+      return;
+    }
+    try {
+      await api.put(`/orders/${order.id}/status`, { status });
+      await refresh(true);
+      notify(`Order status changed to ${status}`);
+    } catch (error) {
+      notify(error.response?.data?.message || 'Order status could not be updated');
     }
   }
 
@@ -652,7 +699,7 @@ export default function App() {
                 </section>
               )}
 
-              {page === 'Customers' && <section className="panel full-panel"><div className="toolbar"><div className="filter-search"><Search size={16} /><input value={search} onChange={event => setSearch(event.target.value)} placeholder="Search customers" /></div><button className="button secondary" onClick={() => exportCsv(customers, 'quickcart-customers.csv')}><Download size={15} /> Export CSV</button></div>{customers.length ? <CustomerTable customers={customers.filter(customer => customer.name.toLowerCase().includes(search.toLowerCase()))} /> : <Empty icon={Users} title="No customers yet" text="Customers are summarized from your saved orders." />}</section>}
+              {page === 'Customers' && <section className="panel full-panel"><div className="toolbar"><div className="filter-search"><Search size={16} /><input value={search} onChange={event => setSearch(event.target.value)} placeholder="Search customers" /></div><button className="button secondary" onClick={() => exportCsv(customers, 'quickcart-customers.csv')}><Download size={15} /> Export CSV</button><button className="button primary" onClick={() => { setCustomerEditing(null); setCustomerForm({ name: '', email: '', address: '' }); setModal('customer'); }}><Plus size={15} /> Add customer</button></div>{customers.length ? <CustomerTable customers={customers.filter(customer => customer.name.toLowerCase().includes(search.toLowerCase()))} onEdit={customer => { setCustomerEditing(customer); setCustomerForm({ name: customer.name || '', email: customer.email || '', address: customer.address || '' }); setModal('customer'); }} onDelete={deleteCustomer} /> : <Empty icon={Users} title="No customers yet" text="Add a customer or record an order to create a customer profile." />}</section>}
 
               {page === 'Analytics' && <><div className="metric-grid three"><Metric icon={TrendingUp} label="Revenue" value={money(totalRevenue)} hint="Selected data view" tint="violet" /><Metric icon={ShoppingBag} label="Orders" value={totalOrders} hint="Selected data view" tint="blue" /><Metric icon={Activity} label="Average order value" value={money(averageOrder)} hint="Revenue divided by orders" tint="teal" /></div><div className="chart-grid"><section className="panel"><PanelTitle title="Sales trend" desc="Revenue by recorded date" /><div className="chart-area tall">{dailyData.length ? <SalesChart data={dailyData} /> : <Empty icon={BarChart3} title="Not enough data" text="Revenue charts appear after an order is recorded." />}</div></section><section className="panel"><PanelTitle title="Category performance" desc="Revenue grouped by category" /><CategoryBreakdown categories={categoryData} totalRevenue={totalRevenue} /></section></div></>}
 
@@ -759,9 +806,9 @@ export default function App() {
       </main>
 
       {modal && <div className="modal-backdrop" onMouseDown={event => { if (!importBusy && event.target === event.currentTarget) setModal(''); }}>
-        <form className={`dialog ${modal === 'import' ? 'import-dialog' : ''}`} onSubmit={modal === 'import' ? (importPreview?.canImport ? commitImport : previewImport) : modal === 'order' ? createOrder : modal === 'category' ? saveCategory : saveProduct}>
+        <form className={`dialog ${modal === 'import' ? 'import-dialog' : ''}`} onSubmit={modal === 'import' ? (importPreview?.canImport ? commitImport : previewImport) : modal === 'order' ? createOrder : modal === 'category' ? saveCategory : modal === 'customer' ? saveCustomer : saveProduct}>
           <div className="dialog-head">
-            <div><div className="eyebrow">{modal === 'import' ? 'SAFE CSV IMPORT' : 'WORKSPACE MANAGEMENT'}</div><h2>{modal === 'import' ? `Import ${importType}` : modal === 'order' ? 'Create new order' : modal === 'category' ? (categoryEditing ? 'Edit category' : 'Add a category') : editing ? 'Edit product' : 'Add a product'}</h2></div>
+            <div><div className="eyebrow">{modal === 'import' ? 'SAFE CSV IMPORT' : 'WORKSPACE MANAGEMENT'}</div><h2>{modal === 'import' ? `Import ${importType}` : modal === 'order' ? 'Create new order' : modal === 'category' ? (categoryEditing ? 'Edit category' : 'Add a category') : modal === 'customer' ? (customerEditing ? 'Edit customer' : 'Add customer') : editing ? 'Edit product' : 'Add a product'}</h2></div>
             <button type="button" className="icon-button" onClick={() => setModal('')} disabled={modal === 'import' && importBusy} aria-label="Close dialog"><X size={19} /></button>
           </div>
           {modal === 'import' ? <>
@@ -793,6 +840,13 @@ export default function App() {
               <option value="" disabled>Select a category</option>{categories.map(category => <option key={category.id} value={category.name}>{category.name}</option>)}
             </select></label>
             <label>Order amount (₹)<input type="number" min="1" step="0.01" value={orderForm.amount} onChange={event => setOrderForm({ ...orderForm, amount: event.target.value })} required /></label>
+            <label>Order status<select value={orderForm.status} onChange={event => setOrderForm({ ...orderForm, status: event.target.value })}>
+              <option>PENDING</option><option>PROCESSING</option><option>COMPLETED</option><option>CANCELLED</option><option>REFUNDED</option>
+            </select></label>
+          </> : modal === 'customer' ? <>
+            <label>Customer name<input value={customerForm.name} onChange={event => setCustomerForm({ ...customerForm, name: event.target.value })} required minLength="2" maxLength="120" /></label>
+            <label>Email address<input type="email" value={customerForm.email} onChange={event => setCustomerForm({ ...customerForm, email: event.target.value })} maxLength="254" /></label>
+            <label>Address<textarea value={customerForm.address} onChange={event => setCustomerForm({ ...customerForm, address: event.target.value })} maxLength="500" /></label>
           </> : modal === 'category' ? (
             <label>Category name<input value={categoryForm.name} onChange={event => setCategoryForm({ name: event.target.value })} placeholder="e.g. Home & Living" required maxLength="80" autoFocus /></label>
           ) : <>
@@ -810,7 +864,7 @@ export default function App() {
           </>}
           <div className="dialog-actions">
             <button type="button" className="button secondary" onClick={() => setModal('')} disabled={modal === 'import' && importBusy}>Cancel</button>
-            <button className="button primary" disabled={modal === 'import' && (importBusy || (importPreview && !importPreview.canImport))}>{modal === 'import' ? (importBusy ? 'Please wait…' : importPreview?.canImport ? `Import ${importPreview.validRows} records` : 'Preview CSV') : modal === 'order' ? 'Create order' : modal === 'category' ? (categoryEditing ? 'Save changes' : 'Add category') : editing ? 'Save changes' : 'Add product'}</button>
+            <button className="button primary" disabled={modal === 'import' && (importBusy || (importPreview && !importPreview.canImport))}>{modal === 'import' ? (importBusy ? 'Please wait…' : importPreview?.canImport ? `Import ${importPreview.validRows} records` : 'Preview CSV') : modal === 'order' ? 'Create order' : modal === 'category' ? (categoryEditing ? 'Save changes' : 'Add category') : modal === 'customer' ? (customerEditing ? 'Save changes' : 'Add customer') : editing ? 'Save changes' : 'Add product'}</button>
           </div>
         </form>
       </div>}
@@ -821,6 +875,7 @@ export default function App() {
         returnPage={returnPage}
         onBack={closeOrderDetails}
         onRetry={() => requestedOrder && openOrderDetails(requestedOrder)}
+        onStatusChange={updateOrderStatus}
       /> : null}
       {toast && <div className="toast"><CheckCircle2 size={17} />{toast}</div>}
     </div>
@@ -886,7 +941,7 @@ function OrderTable({ rows, onOrderClick }) {
   return rows.length ? <div className="table-scroll"><table><thead><tr><th>ORDER ID</th><th>CUSTOMER</th><th>CATEGORY</th><th>DATE</th><th>AMOUNT</th><th>STATUS</th></tr></thead><tbody>{rows.map(order => <tr key={order.id}><td><button className="order-id order-id-link" onClick={() => onOrderClick(order)} aria-label={`View order QC-${String(order.id).padStart(5, '0')}`} title="View order details">#QC-{String(order.id).padStart(5, '0')}</button>{order.demoData && <span className="demo-label">DEMO</span>}</td><td><div className="customer-cell"><div className="avatar pale">{(order.customerName || '?').slice(0, 1).toUpperCase()}</div><strong>{order.customerName}</strong></div></td><td>{order.category}</td><td>{dateFmt(order.createdAt)}</td><td className="amount">{money(order.amount)}</td><td><span className={`status-badge ${(order.status || '').toLowerCase() === 'completed' ? 'good' : 'neutral'}`}>{order.status || 'Recorded'}</span></td></tr>)}</tbody></table></div> : <Empty icon={ShoppingBag} title="No orders found" text="When orders are recorded, they will appear here." />;
 }
 
-function OrderDetailsDrawer({ order, state, error, returnPage, onBack, onRetry }) {
+function OrderDetailsDrawer({ order, state, error, returnPage, onBack, onRetry, onStatusChange }) {
   useEffect(() => {
     function handleKeyDown(event) {
       if (event.key === 'Escape') onBack();
@@ -911,7 +966,7 @@ function OrderDetailsDrawer({ order, state, error, returnPage, onBack, onRetry }
         <p className="order-drawer-subtitle">Order information loaded from your account.</p>
         {order.demoData && <div className="order-demo-banner"><Sparkles size={16} /> Demo order · Not real customer sales</div>}
         <section className="order-detail-card">
-          <div className="order-detail-heading"><div className="order-detail-icon"><ShoppingBag size={19} /></div><div><span>Order status</span><strong className={`status-badge ${(order.status || '').toLowerCase() === 'completed' ? 'good' : 'neutral'}`}>{order.status || 'Recorded'}</strong></div></div>
+          <div className="order-detail-heading"><div className="order-detail-icon"><ShoppingBag size={19} /></div><div><span>Order status</span>{order.demoData ? <strong className={`status-badge ${(order.status || '').toLowerCase() === 'completed' ? 'good' : 'neutral'}`}>{order.status || 'Recorded'}</strong> : <select value={order.status || 'COMPLETED'} onChange={event => onStatusChange(order, event.target.value)}><option>PENDING</option><option>PROCESSING</option><option>COMPLETED</option><option>CANCELLED</option><option>REFUNDED</option></select>}</div></div>
           <div className="order-detail-fields">
             <DetailField label="Order ID" value={orderNumber} />
             <DetailField label="Customer name" value={order.customerName} />
@@ -931,8 +986,8 @@ function DetailField({ label, value, highlight = false }) {
   return <div className={`order-detail-field ${highlight ? 'highlight' : ''}`}><span>{label}</span><strong>{value || '—'}</strong></div>;
 }
 
-function CustomerTable({ customers }) {
-  return customers.length ? <div className="table-scroll"><table><thead><tr><th>CUSTOMER</th><th>ORDERS</th><th>TOTAL SPENT</th><th>LAST ORDER</th><th>SEGMENT</th></tr></thead><tbody>{customers.map(customer => <tr key={customer.name}><td><div className="customer-cell"><div className="avatar pale">{customer.name.slice(0, 1).toUpperCase()}</div><strong>{customer.name}</strong></div></td><td>{customer.orders}</td><td className="amount">{money(customer.spent)}</td><td>{dateFmt(customer.last)}</td><td><span className="status-badge good">{customer.orders > 3 ? 'Returning' : 'Customer'}</span></td></tr>)}</tbody></table></div> : <Empty icon={Users} title="No customers found" text="Customers are summarized from saved orders." />;
+function CustomerTable({ customers, onEdit, onDelete }) {
+  return customers.length ? <div className="table-scroll"><table><thead><tr><th>CUSTOMER</th><th>ORDERS</th><th>TOTAL SPENT</th><th>LAST ORDER</th><th>SEGMENT</th><th /></tr></thead><tbody>{customers.map(customer => <tr key={customer.id || customer.name}><td><div className="customer-cell"><div className="avatar pale">{customer.name.slice(0, 1).toUpperCase()}</div><div><strong>{customer.name}</strong>{customer.email && <small>{customer.email}</small>}</div></div></td><td>{customer.orders}</td><td className="amount">{money(customer.spent)}</td><td>{dateFmt(customer.last)}</td><td><span className="status-badge good">{customer.orders > 3 ? 'Returning' : 'Customer'}</span></td><td><div className="row-actions">{customer.id && <><button className="icon-button" onClick={() => onEdit(customer)} title="Edit customer"><Pencil size={15} /></button><button className="icon-button danger-icon" onClick={() => onDelete(customer)} title="Delete customer"><Trash2 size={15} /></button></>}</div></td></tr>)}</tbody></table></div> : <Empty icon={Users} title="No customers found" text="Customers are summarized from saved orders." />;
 }
 
 function ReportCard({ icon: Icon, title, desc, onClick }) {

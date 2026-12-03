@@ -130,3 +130,10 @@ The original dashboard used demonstration records, not verified company transact
 
 The current version is a full-stack rebuild using React, Spring Boot and PostgreSQL, with JWT authentication, account-scoped data and ADMIN/USER role-based category permissions.
 
+## Customer and order management
+
+- Customer profiles can be created, edited, searched and deleted through the authenticated customer API. Customers with order history are protected from deletion.
+- Orders support PENDING, PROCESSING, COMPLETED, CANCELLED and REFUNDED statuses.
+- Revenue excludes CANCELLED and REFUNDED orders and is included in dashboard and category analytics.
+- The legacy three-column order CSV remains supported. An optional fourth `status` column may be supplied with one of the supported status values.
+

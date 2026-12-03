@@ -72,11 +72,11 @@ public class BulkImportService {
     private final ProductRepository products;
     private final CategoryRepository categories;
     private final OrderRepository orders;
+    private final CustomerRepository customers;
 
-    public BulkImportService(ProductRepository products, CategoryRepository categories, OrderRepository orders) {
-        this.products = products;
-        this.categories = categories;
-        this.orders = orders;
+    public BulkImportService(ProductRepository products, CategoryRepository categories, OrderRepository orders,
+                             CustomerRepository customers) {
+        this.products = products; this.categories = categories; this.orders = orders; this.customers = customers;
     }
 
     @Transactional(Transactional.TxType.SUPPORTS)
@@ -151,8 +151,11 @@ public class BulkImportService {
         for (CsvParser.CsvRecord record : dataRecords) {
             Map<String, String> values = values(record.fields(), headerIndexes, type);
             List<String> errors = new ArrayList<>();
-            if (record.fields().size() != type.headers().size()) {
-                errors.add("Expected " + type.headers().size() + " columns but found " + record.fields().size());
+            int expectedColumns = type == ImportType.ORDERS
+                    ? (headerIndexes.containsKey("status") ? 4 : 3)
+                    : type.headers().size();
+            if (record.fields().size() != expectedColumns) {
+                errors.add("Expected " + expectedColumns + " columns but found " + record.fields().size());
             }
 
             switch (type) {
@@ -190,16 +193,28 @@ public class BulkImportService {
                     length(customer, "customerName", 120, errors);
                     String category = category(values.get("category"), categoryNames, errors);
                     BigDecimal amount = decimal(values.get("amount"), "amount", new BigDecimal("1.00"), errors);
+                    String status = values.getOrDefault("status", "").trim();
+                    if (status.isEmpty()) status = "COMPLETED";
+                    else {
+                        status = status.toUpperCase(Locale.ROOT);
+                        if (!Set.of("PENDING", "PROCESSING", "COMPLETED", "CANCELLED", "REFUNDED").contains(status)) {
+                            errors.add("status must be PENDING, PROCESSING, COMPLETED, CANCELLED or REFUNDED");
+                        }
+                    }
                     if (amount != null && amount.compareTo(new BigDecimal("1.00")) < 0) {
                         errors.add("amount must be at least 1.00");
                     }
                     if (customer.length() > 0 && !category.isEmpty() && amount != null
                             && amount.stripTrailingZeros().scale() <= 2) {
                         String fingerprint = customer + "\u0000" + normalize(category)
-                                + "\u0000" + amount.setScale(2).toPlainString();
+                                + "\u0000" + amount.setScale(2).toPlainString() + "\u0000" + status;
                         if (!seenOrders.add(fingerprint)) errors.add("Order is duplicated in this file");
                     }
-                    if (errors.isEmpty()) orderRows.add(new OrderEntity(customer, category, amount, owner, false));
+                    if (errors.isEmpty()) {
+                        CustomerEntity customerEntity = customers.findByOwnerAndNameIgnoreCase(owner, customer)
+                                .orElseGet(() -> customers.save(new CustomerEntity(customer, null, null, owner)));
+                        orderRows.add(new OrderEntity(customer, category, amount, status, owner, customerEntity, false));
+                    }
                 }
             }
 
@@ -243,7 +258,10 @@ public class BulkImportService {
         Set<String> found = new HashSet<>();
         for (String name : names) {
             if (!found.add(name)) errors.add("Duplicate column header: " + name);
-            else if (!expected.contains(name)) errors.add("Unexpected column header: " + name);
+            else if (!expected.contains(name)
+                    && !(type == ImportType.ORDERS && name.equals("status"))) {
+                errors.add("Unexpected column header: " + name);
+            }
         }
         for (String required : type.headers()) {
             if (!found.contains(normalize(required))) errors.add("Missing required column: " + required);
@@ -266,6 +284,10 @@ public class BulkImportService {
         for (String header : type.headers()) {
             int index = indexes.get(normalize(header));
             values.put(header, index < fields.size() ? fields.get(index).trim() : "");
+        }
+        if (type == ImportType.ORDERS && indexes.containsKey("status")) {
+            int statusIndex = indexes.get("status");
+            values.put("status", statusIndex < fields.size() ? fields.get(statusIndex).trim() : "");
         }
         for (int i = type.headers().size(); i < fields.size(); i++) {
             values.put("extraColumn" + (i - type.headers().size() + 1), fields.get(i).trim());

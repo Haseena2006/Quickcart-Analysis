@@ -10,4 +10,5 @@ public interface CategoryRepository extends JpaRepository<CategoryEntity, Long> 
     Optional<CategoryEntity> findByOwnerAndNameIgnoreCase(UserEntity owner, String name);
     boolean existsByOwnerAndNameIgnoreCase(UserEntity owner, String name);
     boolean existsByOwnerAndNameIgnoreCaseAndIdNot(UserEntity owner, String name, Long id);
+    long countByOwner(UserEntity owner);
 }
