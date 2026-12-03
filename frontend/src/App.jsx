@@ -1,8 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import {
-  Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, Pie, PieChart,
-  ResponsiveContainer, Tooltip, XAxis, YAxis
-} from 'recharts';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity, AlertCircle, BarChart3, Bell, CalendarDays, CheckCircle2,
   ChevronDown, ChevronLeft, ChevronRight, Download, Eye, EyeOff, FileText,
@@ -12,6 +8,7 @@ import {
 } from 'lucide-react';
 import api, { connectLiveEvents } from './api';
 
+const AnalyticsCharts = lazy(() => import('./AnalyticsCharts'));
 const palette = ['#7667e8', '#31b6a0', '#f3a64a', '#5b9bea', '#e27b9b', '#8a98ad'];
 const navGroups = [
   { label: 'WORKSPACE', items: [['Overview', LayoutDashboard]] },
@@ -766,12 +763,12 @@ export default function App() {
                     <section className="panel revenue-panel">
                       <div className="panel-head"><div><h3>Revenue overview</h3><p>Saved orders by day · date filters apply to this view</p></div><select value={period} onChange={event => setPeriod(event.target.value)}><option>7 days</option><option>30 days</option><option>All time</option></select></div>
                       <div className="chart-area">
-                        {dailyData.length ? <RevenueChart data={dateFrom || dateTo ? dailyData : filterDaily(dailyData, period)} /> : <Empty icon={BarChart3} title="No revenue data yet" text="Create your first order or explore clearly labelled demo data." />}
+                        {dailyData.length ? <Suspense fallback={<div className="chart-loading" role="status">Loading chart…</div>}><AnalyticsCharts kind="revenue" data={dateFrom || dateTo ? dailyData : filterDaily(dailyData, period)} money={money} dateFmt={dateFmt} /></Suspense> : <Empty icon={BarChart3} title="No revenue data yet" text="Create your first order or explore clearly labelled demo data." />}
                       </div>
                     </section>
                     <section className="panel category-panel">
                       <PanelTitle title="Revenue by category" desc="Category contribution" action={<button className="text-button" onClick={() => setPage('Categories')}>View all <ChevronRight size={14} /></button>} />
-                      {categoryData.length ? <CategoryDonut data={categoryData} /> : <Empty icon={Tag} title="No category activity" text="Category analytics appear when orders are recorded." />}
+                      {categoryData.length ? <Suspense fallback={<div className="chart-loading donut-loading" role="status">Loading chart…</div>}><AnalyticsCharts kind="categories" data={categoryData} money={money} /></Suspense> : <Empty icon={Tag} title="No category activity" text="Category analytics appear when orders are recorded." />}
                     </section>
                   </div>
                   <section className="panel table-panel"><PanelTitle title="Recent orders" desc="Latest activity in this data view" action={<button className="text-button" onClick={() => setPage('Orders')}>View all orders <ChevronRight size={14} /></button>} /><OrderTable rows={orders.slice(0, 6)} onOrderClick={openOrderDetails} /></section>
@@ -854,7 +851,7 @@ export default function App() {
                 </section>
               )}
 
-              {page === 'Analytics' && <><div className="metric-grid three"><Metric icon={TrendingUp} label="Revenue" value={money(totalRevenue)} hint="Selected data view" tint="violet" /><Metric icon={ShoppingBag} label="Orders" value={totalOrders} hint="Selected data view" tint="blue" /><Metric icon={Activity} label="Average order value" value={money(averageOrder)} hint="Revenue divided by orders" tint="teal" /></div><div className="chart-grid"><section className="panel"><PanelTitle title="Sales trend" desc="Revenue by recorded date" /><div className="chart-area tall">{dailyData.length ? <SalesChart data={dailyData} /> : <Empty icon={BarChart3} title="Not enough data" text="Revenue charts appear after an order is recorded." />}</div></section><section className="panel"><PanelTitle title="Category performance" desc="Revenue grouped by category" /><CategoryBreakdown categories={categoryData} totalRevenue={totalRevenue} /></section></div></>}
+              {page === 'Analytics' && <><div className="metric-grid three"><Metric icon={TrendingUp} label="Revenue" value={money(totalRevenue)} hint="Selected data view" tint="violet" /><Metric icon={ShoppingBag} label="Orders" value={totalOrders} hint="Selected data view" tint="blue" /><Metric icon={Activity} label="Average order value" value={money(averageOrder)} hint="Revenue divided by orders" tint="teal" /></div><div className="chart-grid"><section className="panel"><PanelTitle title="Sales trend" desc="Revenue by recorded date" /><div className="chart-area tall">{dailyData.length ? <Suspense fallback={<div className="chart-loading" role="status">Loading chart…</div>}><AnalyticsCharts kind="sales" data={dailyData} money={money} /></Suspense> : <Empty icon={BarChart3} title="Not enough data" text="Revenue charts appear after an order is recorded." />}</div></section><section className="panel"><PanelTitle title="Category performance" desc="Revenue grouped by category" /><CategoryBreakdown categories={categoryData} totalRevenue={totalRevenue} /></section></div></>}
 
               {page === 'Categories' && (
                 <div className="category-management">
@@ -1087,18 +1084,6 @@ function PanelTitle({ title, desc, action }) {
 
 function Empty({ icon: Icon, title, text, action }) {
   return <div className="empty-state"><div className="empty-icon"><Icon size={22} /></div><strong>{title}</strong><p>{text}</p>{action}</div>;
-}
-
-function RevenueChart({ data }) {
-  return <ResponsiveContainer width="100%" height="100%"><AreaChart data={data} margin={{ top: 10, right: 12, left: 0, bottom: 0 }}><defs><linearGradient id="revenueFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#7869e8" stopOpacity={0.22} /><stop offset="95%" stopColor="#7869e8" stopOpacity={0} /></linearGradient></defs><CartesianGrid stroke="#edf0f5" vertical={false} /><XAxis dataKey="date" tickFormatter={value => new Date(value).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })} tickLine={false} axisLine={false} tick={{ fill: '#9299aa', fontSize: 11 }} /><YAxis tickFormatter={value => `₹${value >= 1000 ? `${(value / 1000).toFixed(0)}k` : value}`} tickLine={false} axisLine={false} tick={{ fill: '#9299aa', fontSize: 11 }} width={55} /><Tooltip formatter={value => money(value)} labelFormatter={dateFmt} /><Area type="monotone" dataKey="revenue" stroke="#7869e8" strokeWidth={2.5} fill="url(#revenueFill)" activeDot={{ r: 5, strokeWidth: 0 }} /></AreaChart></ResponsiveContainer>;
-}
-
-function SalesChart({ data }) {
-  return <ResponsiveContainer width="100%" height="100%"><BarChart data={data}><CartesianGrid stroke="#edf0f5" vertical={false} /><XAxis dataKey="date" tick={{ fontSize: 11 }} /><YAxis tickFormatter={value => `₹${value}`} /><Tooltip formatter={money} /><Bar dataKey="revenue" fill="#7869e8" radius={[6, 6, 0, 0]} /></BarChart></ResponsiveContainer>;
-}
-
-function CategoryDonut({ data }) {
-  return <><div className="donut-wrap"><ResponsiveContainer width="100%" height="100%"><PieChart><Pie data={data} dataKey="revenue" nameKey="category" innerRadius="62%" outerRadius="86%" paddingAngle={3} stroke="none">{data.map((item, index) => <Cell key={item.category} fill={palette[index % palette.length]} />)}</Pie><Tooltip formatter={money} /></PieChart></ResponsiveContainer><div className="donut-center"><strong>{data.length}</strong><span>Categories</span></div></div><div className="legend-list">{data.slice(0, 4).map((item, index) => <div key={item.category}><span><i style={{ background: palette[index % palette.length] }} />{item.category}</span><strong>{money(item.revenue)}</strong></div>)}</div></>;
 }
 
 function CategoryBreakdown({ categories: categoryRows, totalRevenue }) {

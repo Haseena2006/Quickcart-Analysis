@@ -130,6 +130,8 @@
 .mode-switch button{min-height:32px;padding:0 11px;border:0;border-radius:6px;background:transparent;color:#72798b;font:inherit;font-size:10px;font-weight:700;cursor:pointer}
 .mode-switch button.active{background:#eeecff;color:#6758d8}
 .empty-actions{display:flex;flex-wrap:wrap;justify-content:center;gap:9px;margin-top:14px}
+.chart-loading{height:100%;min-height:180px;display:grid;place-items:center;color:#9298a8;font-size:12px}
+.chart-loading.donut-loading{height:220px}
 .metric-grid:not(.three) .metric-card{min-width:0}
 @media(max-width:760px){.heading-actions{flex-wrap:wrap}.mode-switch{order:1}.empty-actions{align-items:stretch}}
 @media(max-width:420px){.mode-switch button{padding:0 8px;font-size:9px}.metric-card{padding:14px}}
