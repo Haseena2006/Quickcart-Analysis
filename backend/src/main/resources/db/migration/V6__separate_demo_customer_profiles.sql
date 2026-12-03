@@ -1,6 +1,7 @@
 ALTER TABLE customers
     ADD COLUMN IF NOT EXISTS demo_data BOOLEAN NOT NULL DEFAULT FALSE;
 
+-- V5 creates this as a standalone expression index, not a table constraint.
 DROP INDEX IF EXISTS ux_customers_owner_name;
 
 CREATE UNIQUE INDEX IF NOT EXISTS ux_customers_owner_name_demo
@@ -42,20 +43,16 @@ ORDER BY o.owner_id, LOWER(BTRIM(o.customer_name)), o.id
 ON CONFLICT DO NOTHING;
 
 UPDATE orders o
-SET customer_id = c.id
-FROM customers c
+SET customer_id = demo_customers.id
+FROM (
+    SELECT DISTINCT ON (c.owner_id, LOWER(BTRIM(c.name)))
+           c.id, c.owner_id, LOWER(BTRIM(c.name)) AS normalized_name
+    FROM customers c
+    WHERE c.demo_data = TRUE
+    ORDER BY c.owner_id, LOWER(BTRIM(c.name)), c.id
+) demo_customers
 WHERE o.demo_data = TRUE
-  AND o.owner_id = c.owner_id
-  AND LOWER(BTRIM(o.customer_name)) = LOWER(BTRIM(c.name))
-  AND c.demo_data = TRUE
+  AND o.owner_id = demo_customers.owner_id
+  AND LOWER(BTRIM(o.customer_name)) = demo_customers.normalized_name
   AND o.owner_id IS NOT NULL
-  AND (
-      o.customer_id IS NULL
-      OR NOT EXISTS (
-          SELECT 1
-          FROM customers linked
-          WHERE linked.id = o.customer_id
-            AND linked.owner_id = o.owner_id
-            AND linked.demo_data = TRUE
-      )
-  );
+  AND o.customer_id IS DISTINCT FROM demo_customers.id;

@@ -42,9 +42,11 @@ class V6MigrationSafetyTest {
         int start = sql.lastIndexOf("UPDATE orders o");
         String reassignment = sql.substring(start);
 
-        assertTrue(reassignment.contains("SET customer_id = c.id"));
+        assertTrue(reassignment.contains("SET customer_id = demo_customers.id"));
         assertTrue(reassignment.contains("o.demo_data = TRUE"));
         assertFalse(reassignment.contains("o.demo_data = FALSE"));
+        assertTrue(reassignment.contains("DISTINCT ON (c.owner_id, LOWER(BTRIM(c.name)))"));
+        assertTrue(reassignment.contains("ORDER BY c.owner_id, LOWER(BTRIM(c.name)), c.id"));
     }
 
     @Test
