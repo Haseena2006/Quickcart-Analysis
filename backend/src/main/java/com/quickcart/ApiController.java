@@ -205,15 +205,34 @@ public class ApiController {
     @GetMapping("/api/customers")
     public List<Map<String, Object>> customers(@RequestParam(defaultValue = "false") boolean demo,
                                                Principal principal) {
-        Map<String, List<OrderEntity>> byName = orders.findAllByOwnerAndDemoDataOrderByCreatedAtDesc(currentUser(principal), demo)
-                .stream().collect(Collectors.groupingBy(OrderEntity::getCustomerName));
-        return byName.entrySet().stream().map(entry -> {
-            List<OrderEntity> customerOrders = entry.getValue();
-            BigDecimal spent = customerOrders.stream().map(OrderEntity::getAmount).reduce(BigDecimal.ZERO, BigDecimal::add);
-            LocalDateTime lastOrder = customerOrders.stream().map(OrderEntity::getCreatedAt).max(LocalDateTime::compareTo).orElseThrow();
-            return Map.<String, Object>of("name", entry.getKey(), "orders", customerOrders.size(),
-                    "spent", spent, "last", lastOrder.toString());
-        }).sorted(Comparator.comparing(row -> (BigDecimal) row.get("spent"), Comparator.reverseOrder())).toList();
+        UserEntity owner = currentUser(principal);
+        CustomerProvenance provenance = demo ? CustomerProvenance.DEMO : CustomerProvenance.REAL;
+        List<CustomerEntity> profiles =
+                customerProfiles.findAllByOwnerAndProvenanceOrderByNameAsc(owner, provenance);
+        if (profiles.isEmpty()) {
+            return List.of();
+        }
+
+        List<Long> customerIds = profiles.stream().map(CustomerEntity::getId).toList();
+        Map<Long, CustomerOrderSummary> summaries =
+                orders.summarizeByOwnerAndDemoDataAndCustomerIds(owner, demo, customerIds).stream()
+                        .collect(Collectors.toMap(CustomerOrderSummary::customerId, summary -> summary));
+
+        return profiles.stream().map(profile -> {
+            CustomerOrderSummary summary = summaries.get(profile.getId());
+            Map<String, Object> result = new LinkedHashMap<>();
+            result.put("id", profile.getId());
+            result.put("name", profile.getName());
+            result.put("email", profile.getEmail());
+            result.put("provenance", profile.getProvenance().name());
+            result.put("orders", summary == null ? 0 : Math.toIntExact(summary.orderCount()));
+            result.put("spent", summary == null || summary.spent() == null
+                    ? BigDecimal.ZERO : summary.spent());
+            result.put("last", summary == null || summary.lastOrder() == null
+                    ? null : summary.lastOrder().toString());
+            return result;
+        }).sorted(Comparator.comparing(
+                row -> (BigDecimal) row.get("spent"), Comparator.reverseOrder())).toList();
     }
 
     @PostMapping("/api/orders")

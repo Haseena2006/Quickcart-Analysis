@@ -23,6 +23,7 @@ import javax.crypto.spec.SecretKeySpec;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.security.Principal;
+import java.time.LocalDateTime;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
@@ -31,6 +32,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
@@ -87,6 +89,79 @@ class ApiControllerTest {
         assertEquals(4L, overview.get("totalCategories"));
         assertEquals(7L, overview.get("totalProducts"));
         verify(customerProfiles).countByOwnerAndProvenance(owner, CustomerProvenance.REAL);
+    }
+
+    @Test
+    void customersEndpointIncludesRealProfilesWithoutOrdersAndExcludesOtherProvenance() {
+        CustomerEntity realCustomer = new CustomerEntity("Manual Buyer", "buyer@example.com", null, owner);
+        ReflectionTestUtils.setField(realCustomer, "id", 31L);
+        when(customerProfiles.findAllByOwnerAndProvenanceOrderByNameAsc(owner, CustomerProvenance.REAL))
+                .thenReturn(List.of(realCustomer));
+        when(orders.summarizeByOwnerAndDemoDataAndCustomerIds(owner, false, List.of(31L)))
+                .thenReturn(List.of());
+
+        List<Map<String, Object>> result = controller.customers(false, principal);
+
+        assertEquals(1, result.size());
+        assertEquals(31L, result.get(0).get("id"));
+        assertEquals("Manual Buyer", result.get(0).get("name"));
+        assertEquals("buyer@example.com", result.get(0).get("email"));
+        assertEquals("REAL", result.get(0).get("provenance"));
+        assertEquals(0, result.get(0).get("orders"));
+        assertEquals(BigDecimal.ZERO, result.get(0).get("spent"));
+        assertNull(result.get(0).get("last"));
+        verify(customerProfiles).findAllByOwnerAndProvenanceOrderByNameAsc(owner, CustomerProvenance.REAL);
+        verify(customerProfiles, never()).findAllByOwnerAndProvenanceOrderByNameAsc(
+                owner, CustomerProvenance.UNKNOWN);
+        verify(customerProfiles, never()).findAllByOwnerAndProvenanceOrderByNameAsc(
+                owner, CustomerProvenance.DEMO);
+        verify(orders).summarizeByOwnerAndDemoDataAndCustomerIds(owner, false, List.of(31L));
+    }
+
+    @Test
+    void customersEndpointUsesDemoProfilesAndOnlyTheirOwnerScopedDemoOrderSummary() {
+        CustomerEntity demoCustomer = new CustomerEntity(
+                "Demo Buyer", null, null, owner, CustomerProvenance.DEMO);
+        ReflectionTestUtils.setField(demoCustomer, "id", 41L);
+        when(customerProfiles.findAllByOwnerAndProvenanceOrderByNameAsc(owner, CustomerProvenance.DEMO))
+                .thenReturn(List.of(demoCustomer));
+        when(orders.summarizeByOwnerAndDemoDataAndCustomerIds(owner, true, List.of(41L)))
+                .thenReturn(List.of(new CustomerOrderSummary(
+                        41L, 2L, new BigDecimal("40.00"), LocalDateTime.parse("2026-01-02T03:04:05"))));
+
+        List<Map<String, Object>> result = controller.customers(true, principal);
+
+        assertEquals(1, result.size());
+        assertEquals("DEMO", result.get(0).get("provenance"));
+        assertEquals(2, result.get(0).get("orders"));
+        assertEquals(new BigDecimal("40.00"), result.get(0).get("spent"));
+        assertEquals("2026-01-02T03:04:05", result.get(0).get("last"));
+        verify(customerProfiles).findAllByOwnerAndProvenanceOrderByNameAsc(owner, CustomerProvenance.DEMO);
+        verify(orders).summarizeByOwnerAndDemoDataAndCustomerIds(owner, true, List.of(41L));
+    }
+
+    @Test
+    void overviewWithNoRealOrdersReturnsTheCompleteZeroMetricsObject() {
+        when(orders.findAllByOwnerAndDemoDataOrderByCreatedAtDesc(owner, false)).thenReturn(List.of());
+        when(products.findAllByOwnerAndDemoDataOrderByIdDesc(owner, false)).thenReturn(List.of());
+        when(products.countByOwnerAndDemoData(owner, false)).thenReturn(7L);
+        when(categories.countByOwner(owner)).thenReturn(4L);
+        when(customerProfiles.countByOwnerAndProvenance(owner, CustomerProvenance.REAL)).thenReturn(2L);
+        when(orders.countByOwnerAndDemoData(owner, true)).thenReturn(12L);
+
+        Map<String, Object> result = controller.overview(false, null, null, principal);
+
+        assertEquals(0, result.get("totalOrders"));
+        assertEquals(BigDecimal.ZERO, result.get("totalRevenue"));
+        assertEquals(BigDecimal.ZERO, result.get("averageOrderValue"));
+        assertEquals(0L, result.get("uniqueBuyers"));
+        assertEquals(2L, result.get("totalCustomerProfiles"));
+        assertEquals(7L, result.get("totalProducts"));
+        assertEquals(4L, result.get("totalCategories"));
+        assertEquals(true, result.get("hasDemoData"));
+        assertEquals(List.of(), result.get("categoryRevenue"));
+        assertEquals(List.of(), result.get("dailyRevenue"));
+        assertEquals(List.of(), result.get("recentOrders"));
     }
 
     @Test
