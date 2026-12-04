@@ -97,18 +97,21 @@ class BulkImportServiceTest {
     void orderImportCreatesAndAssociatesRealCustomerProfiles() {
         when(categories.findAllByOwnerOrderByNameAsc(owner))
                 .thenReturn(List.of(new CategoryEntity("Electronics", owner)));
-        when(customers.findByOwnerAndNameIgnoreCaseAndDemoData(owner, "Alex", false))
+        when(customers.findByOwnerAndNameAndProvenance(owner, "Alex", CustomerProvenance.REAL))
                 .thenReturn(java.util.Optional.empty());
+        when(customers.existsByOwnerAndNameAndProvenance(owner, "Alex", CustomerProvenance.UNKNOWN))
+                .thenReturn(false);
         when(customers.save(any(CustomerEntity.class))).thenAnswer(invocation -> invocation.getArgument(0));
         var file = csv("customerName,category,amount\nAlex,Electronics,25.00\n");
 
         var result = imports.importCsv(BulkImportService.ImportType.ORDERS, file, owner);
 
         assertEquals(1, result.importedCount());
-        verify(customers).save(argThat(customer -> !customer.isDemoData()));
+        verify(customers).save(argThat(customer -> customer.getProvenance() == CustomerProvenance.REAL));
         verify(orders).saveAll(argThat(rows -> {
             OrderEntity order = rows.iterator().next();
-            return order.getCustomer() != null && !order.getCustomer().isDemoData();
+            return order.getCustomer() != null
+                    && order.getCustomer().getProvenance() == CustomerProvenance.REAL;
         }));
     }
 
@@ -121,6 +124,23 @@ class BulkImportServiceTest {
                 "customerName,category,amount\nAlex,Electronics,25.00\n"), owner);
 
         assertEquals(1, preview.validRows());
+        verify(customers, never()).save(any(CustomerEntity.class));
+    }
+
+    @Test
+    void orderPreviewRequiresReviewForUnknownCustomerProvenance() {
+        when(categories.findAllByOwnerOrderByNameAsc(owner))
+                .thenReturn(List.of(new CategoryEntity("Electronics", owner)));
+        when(customers.findAllByOwnerAndProvenanceOrderByNameAsc(owner, CustomerProvenance.UNKNOWN))
+                .thenReturn(List.of(new CustomerEntity(
+                        "Legacy Buyer", null, null, owner, CustomerProvenance.UNKNOWN)));
+
+        var preview = imports.preview(BulkImportService.ImportType.ORDERS, csv(
+                "customerName,category,amount\nLegacy Buyer,Electronics,25.00\n"), owner);
+
+        assertEquals(1, preview.invalidRows());
+        assertTrue(preview.rows().get(0).errors().stream()
+                .anyMatch(error -> error.contains("unknown provenance")));
         verify(customers, never()).save(any(CustomerEntity.class));
     }
 
@@ -161,7 +181,8 @@ class BulkImportServiceTest {
     @Test
     void customerPreviewRejectsNormalizedDuplicatesAgainstRealProfiles() {
         when(categories.findAllByOwnerOrderByNameAsc(owner)).thenReturn(List.of());
-        when(customers.findAllByOwnerAndDemoDataOrderByNameAsc(owner, false))
+        when(customers.findAllByOwnerAndProvenanceInOrderByNameAsc(
+                owner, List.of(CustomerProvenance.REAL, CustomerProvenance.UNKNOWN)))
                 .thenReturn(List.of(new CustomerEntity("Ava Shah", null, null, owner)));
 
         var preview = imports.preview(BulkImportService.ImportType.CUSTOMERS, csv(
@@ -176,9 +197,26 @@ class BulkImportServiceTest {
     }
 
     @Test
+    void customerPreviewTreatsUnknownProfilesAsNameConflicts() {
+        when(categories.findAllByOwnerOrderByNameAsc(owner)).thenReturn(List.of());
+        when(customers.findAllByOwnerAndProvenanceInOrderByNameAsc(
+                owner, List.of(CustomerProvenance.REAL, CustomerProvenance.UNKNOWN)))
+                .thenReturn(List.of(new CustomerEntity(
+                        "Legacy Buyer", null, null, owner, CustomerProvenance.UNKNOWN)));
+
+        var preview = imports.preview(BulkImportService.ImportType.CUSTOMERS, csv(
+                "name,email,address\nLegacy Buyer,,\n"), owner);
+
+        assertEquals(1, preview.invalidRows());
+        assertTrue(preview.rows().get(0).errors().contains("Customer already exists"));
+        verify(customers, never()).saveAll(anyList());
+    }
+
+    @Test
     void customerImportCreatesRealProfilesWithoutCreatingOrdersOrTouchingProducts() {
         when(categories.findAllByOwnerOrderByNameAsc(owner)).thenReturn(List.of());
-        when(customers.findAllByOwnerAndDemoDataOrderByNameAsc(owner, false)).thenReturn(List.of());
+        when(customers.findAllByOwnerAndProvenanceInOrderByNameAsc(
+                owner, List.of(CustomerProvenance.REAL, CustomerProvenance.UNKNOWN))).thenReturn(List.of());
         when(customers.saveAll(anyList())).thenAnswer(invocation -> invocation.getArgument(0));
 
         var result = imports.importCsv(BulkImportService.ImportType.CUSTOMERS, csv(
@@ -190,7 +228,8 @@ class BulkImportServiceTest {
         assertEquals(2, result.importedCount());
         verify(customers).saveAll(argThat(rows -> {
             List<CustomerEntity> imported = StreamSupport.stream(rows.spliterator(), false).toList();
-            return imported.size() == 2 && imported.stream().noneMatch(CustomerEntity::isDemoData);
+            return imported.size() == 2 && imported.stream()
+                    .allMatch(customer -> customer.getProvenance() == CustomerProvenance.REAL);
         }));
         verify(orders, never()).saveAll(anyList());
         verify(products, never()).saveAll(anyList());
@@ -199,7 +238,8 @@ class BulkImportServiceTest {
     @Test
     void customerImportRejectsBadEmailAndDuplicateRowsAtomically() {
         when(categories.findAllByOwnerOrderByNameAsc(owner)).thenReturn(List.of());
-        when(customers.findAllByOwnerAndDemoDataOrderByNameAsc(owner, false)).thenReturn(List.of());
+        when(customers.findAllByOwnerAndProvenanceInOrderByNameAsc(
+                owner, List.of(CustomerProvenance.REAL, CustomerProvenance.UNKNOWN))).thenReturn(List.of());
 
         var preview = imports.preview(BulkImportService.ImportType.CUSTOMERS, csv(
                 "name,email,address\n"

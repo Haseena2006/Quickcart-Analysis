@@ -52,8 +52,10 @@ public class DemoDataController {
         }
         String[] customerNames = {"Aarav Mehta", "Diya Shah", "Kabir Nair", "Mira Rao", "Ishaan Kapoor", "Anaya Das"};
         List<CustomerEntity> demoCustomers = Arrays.stream(customerNames)
-                .map(name -> this.customers.findByOwnerAndNameIgnoreCaseAndDemoData(owner, name, true)
-                        .orElseGet(() -> this.customers.save(new CustomerEntity(name, null, null, owner, true))))
+                .map(name -> this.customers.findByOwnerAndNameAndProvenance(
+                                owner, name, CustomerProvenance.DEMO)
+                        .orElseGet(() -> this.customers.save(new CustomerEntity(
+                                name, null, null, owner, CustomerProvenance.DEMO))))
                 .toList();
         for (int i = 0; i < 12; i++) {
             int customerIndex = i % demoCustomers.size();

@@ -107,9 +107,17 @@ public class BulkImportService {
                 for (OrderEntity order : analysis.orders()) {
                     String key = normalize(order.getCustomerName());
                     CustomerEntity customer = customerCache.computeIfAbsent(key, ignored ->
-                            customers.findByOwnerAndNameIgnoreCaseAndDemoData(owner, order.getCustomerName(), false)
-                                    .orElseGet(() -> customers.save(new CustomerEntity(
-                                            order.getCustomerName(), null, null, owner))));
+                            customers.findByOwnerAndNameAndProvenance(
+                                            owner, order.getCustomerName(), CustomerProvenance.REAL)
+                                    .orElseGet(() -> {
+                                        if (customers.existsByOwnerAndNameAndProvenance(
+                                                owner, order.getCustomerName(), CustomerProvenance.UNKNOWN)) {
+                                            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                                                    "A customer with unknown provenance has this name; review it before importing orders");
+                                        }
+                                        return customers.save(new CustomerEntity(
+                                                order.getCustomerName(), null, null, owner));
+                                    }));
                     order.setCustomer(customer);
                 }
                 orders.saveAll(analysis.orders());
@@ -154,10 +162,18 @@ public class BulkImportService {
         Set<String> existingCategoryNames = new HashSet<>(categoryNames.keySet());
         Set<String> existingCustomerNames = new HashSet<>();
         if (type == ImportType.CUSTOMERS) {
-            customers.findAllByOwnerAndDemoDataOrderByNameAsc(owner, false).stream()
+            customers.findAllByOwnerAndProvenanceInOrderByNameAsc(owner,
+                            List.of(CustomerProvenance.REAL, CustomerProvenance.UNKNOWN)).stream()
                     .map(CustomerEntity::getName)
                     .map(BulkImportService::normalize)
                     .forEach(existingCustomerNames::add);
+        }
+        Set<String> unknownCustomerNames = new HashSet<>();
+        if (type == ImportType.ORDERS) {
+            customers.findAllByOwnerAndProvenanceOrderByNameAsc(owner, CustomerProvenance.UNKNOWN).stream()
+                    .map(CustomerEntity::getName)
+                    .map(BulkImportService::normalize)
+                    .forEach(unknownCustomerNames::add);
         }
         Set<String> seenNames = new HashSet<>();
         Set<String> seenCustomerNames = new HashSet<>();
@@ -243,6 +259,9 @@ public class BulkImportService {
                 case ORDERS -> {
                     String customer = required(values, "customerName", errors);
                     length(customer, "customerName", 120, errors);
+                    if (unknownCustomerNames.contains(normalize(customer))) {
+                        errors.add("Customer profile has unknown provenance; review it before importing orders");
+                    }
                     String category = category(values.get("category"), categoryNames, errors);
                     BigDecimal amount = decimal(values.get("amount"), "amount", new BigDecimal("1.00"), errors);
                     String status = values.getOrDefault("status", "").trim();

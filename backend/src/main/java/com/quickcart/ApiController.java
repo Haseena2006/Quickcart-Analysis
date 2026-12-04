@@ -10,6 +10,9 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import javax.crypto.SecretKey;
 import java.math.BigDecimal;
@@ -151,7 +154,8 @@ public class ApiController {
                 order -> order.getCreatedAt().toLocalDate(), TreeMap::new,
                 Collectors.mapping(OrderEntity::getAmount, Collectors.reducing(BigDecimal.ZERO, BigDecimal::add))));
         long productCount = products.countByOwnerAndDemoData(owner, demo);
-        long profileCount = customerProfiles.countByOwnerAndDemoData(owner, demo);
+        long profileCount = customerProfiles.countByOwnerAndProvenance(owner,
+                demo ? CustomerProvenance.DEMO : CustomerProvenance.REAL);
         long uniqueBuyers = selected.stream().map(order -> normalizeCustomerName(order.getCustomerName()))
                 .filter(name -> !name.isEmpty()).distinct().count();
         Map<String, Object> response = new LinkedHashMap<>();
@@ -214,6 +218,7 @@ public class ApiController {
 
     @PostMapping("/api/orders")
     @ResponseStatus(HttpStatus.CREATED)
+    @Transactional
     public Map<String, Object> create(@Valid @RequestBody NewOrder request, Principal principal) {
         UserEntity owner = currentUser(principal);
         if (request.orderDate() != null && request.orderDate().isAfter(LocalDate.now())) {
@@ -225,13 +230,21 @@ public class ApiController {
                         "Select a category belonging to this account"));
         String status = normalizeOrderStatus(request.status());
         String customerName = request.customerName().trim();
-        CustomerEntity customer = customerProfiles.findByOwnerAndNameIgnoreCaseAndDemoData(owner, customerName, false)
-                .orElseGet(() -> customerProfiles.save(new CustomerEntity(customerName, null, null, owner)));
+        CustomerEntity customer = customerProfiles.findByOwnerAndNameAndProvenance(
+                        owner, customerName, CustomerProvenance.REAL)
+                .orElseGet(() -> {
+                    if (customerProfiles.existsByOwnerAndNameAndProvenance(
+                            owner, customerName, CustomerProvenance.UNKNOWN)) {
+                        throw new ResponseStatusException(HttpStatus.CONFLICT,
+                                "A customer with unknown provenance has this name; review it before creating an order");
+                    }
+                    return customerProfiles.save(new CustomerEntity(customerName, null, null, owner));
+                });
         OrderEntity order = new OrderEntity(customerName, category,
                 request.amount(), status, owner, customer, false);
         order.setOrderDate(request.orderDate());
         OrderEntity saved = orders.save(order);
-        notifyOrderCreated(owner.getId());
+        notifyOrderCreatedAfterCommit(owner.getId());
         return orderView(saved);
     }
 
@@ -291,6 +304,19 @@ public class ApiController {
                 ownerClients.remove(emitter);
             }
         }
+    }
+
+    private void notifyOrderCreatedAfterCommit(Long ownerId) {
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            notifyOrderCreated(ownerId);
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                notifyOrderCreated(ownerId);
+            }
+        });
     }
 
     private UserEntity currentUser(Principal principal) {

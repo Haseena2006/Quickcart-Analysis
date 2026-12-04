@@ -8,16 +8,26 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.aop.framework.ProxyFactory;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
+import org.springframework.transaction.interceptor.TransactionInterceptor;
+import org.springframework.transaction.support.AbstractPlatformTransactionManager;
+import org.springframework.transaction.support.DefaultTransactionStatus;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import org.springframework.web.server.ResponseStatusException;
 
 import javax.crypto.SecretKey;
 import javax.crypto.spec.SecretKeySpec;
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.security.Principal;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -63,7 +73,7 @@ class ApiControllerTest {
         when(products.findAllByOwnerAndDemoDataOrderByIdDesc(owner, false)).thenReturn(List.of());
         when(products.countByOwnerAndDemoData(owner, false)).thenReturn(7L);
         when(categories.countByOwner(owner)).thenReturn(4L);
-        when(customerProfiles.countByOwnerAndDemoData(owner, false)).thenReturn(3L);
+        when(customerProfiles.countByOwnerAndProvenance(owner, CustomerProvenance.REAL)).thenReturn(3L);
         when(orders.countByOwnerAndDemoData(owner, true)).thenReturn(0L);
 
         Map<String, Object> overview = controller.overview(false, null, null, principal);
@@ -76,7 +86,7 @@ class ApiControllerTest {
         assertEquals(3L, overview.get("totalCustomers"));
         assertEquals(4L, overview.get("totalCategories"));
         assertEquals(7L, overview.get("totalProducts"));
-        verify(customerProfiles).countByOwnerAndDemoData(owner, false);
+        verify(customerProfiles).countByOwnerAndProvenance(owner, CustomerProvenance.REAL);
     }
 
     @Test
@@ -84,7 +94,7 @@ class ApiControllerTest {
         CustomerEntity customer = new CustomerEntity("Ava Shah", null, null, owner);
         when(categories.findByOwnerAndNameIgnoreCase(owner, "electronics"))
                 .thenReturn(Optional.of(new CategoryEntity("Electronics", owner)));
-        when(customerProfiles.findByOwnerAndNameIgnoreCaseAndDemoData(owner, "Ava Shah", false))
+        when(customerProfiles.findByOwnerAndNameAndProvenance(owner, "Ava Shah", CustomerProvenance.REAL))
                 .thenReturn(Optional.of(customer));
         when(orders.save(any(OrderEntity.class))).thenAnswer(invocation -> {
             OrderEntity order = invocation.getArgument(0);
@@ -109,8 +119,10 @@ class ApiControllerTest {
     void createOrderCreatesOnlyARealProfileWhenCustomerDoesNotExist() {
         when(categories.findByOwnerAndNameIgnoreCase(owner, "Electronics"))
                 .thenReturn(Optional.of(new CategoryEntity("Electronics", owner)));
-        when(customerProfiles.findByOwnerAndNameIgnoreCaseAndDemoData(owner, "New Buyer", false))
+        when(customerProfiles.findByOwnerAndNameAndProvenance(owner, "New Buyer", CustomerProvenance.REAL))
                 .thenReturn(Optional.empty());
+        when(customerProfiles.existsByOwnerAndNameAndProvenance(
+                owner, "New Buyer", CustomerProvenance.UNKNOWN)).thenReturn(false);
         when(customerProfiles.save(any(CustomerEntity.class))).thenAnswer(invocation -> invocation.getArgument(0));
         when(orders.save(any(OrderEntity.class))).thenAnswer(invocation -> {
             OrderEntity order = invocation.getArgument(0);
@@ -121,11 +133,91 @@ class ApiControllerTest {
         controller.create(new ApiController.NewOrder(
                 "New Buyer", "Electronics", new BigDecimal("20.00"), null, null), principal);
 
-        verify(customerProfiles).save(argThat(customer -> !customer.isDemoData()
+        verify(customerProfiles).save(argThat(customer -> customer.getProvenance() == CustomerProvenance.REAL
                 && customer.getName().equals("New Buyer")));
         verify(orders).save(argThat(order -> order.getCustomer() != null
-                && !order.getCustomer().isDemoData()
+                && order.getCustomer().getProvenance() == CustomerProvenance.REAL
                 && order.getStatus().equals("COMPLETED")));
+    }
+
+    @Test
+    void createOrderRollsBackTransactionWhenOrderSaveFails() {
+        when(categories.findByOwnerAndNameIgnoreCase(owner, "Electronics"))
+                .thenReturn(Optional.of(new CategoryEntity("Electronics", owner)));
+        when(customerProfiles.findByOwnerAndNameAndProvenance(owner, "New Buyer", CustomerProvenance.REAL))
+                .thenReturn(Optional.empty());
+        when(customerProfiles.existsByOwnerAndNameAndProvenance(
+                owner, "New Buyer", CustomerProvenance.UNKNOWN)).thenReturn(false);
+        when(customerProfiles.save(any(CustomerEntity.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+        when(orders.save(any(OrderEntity.class)))
+                .thenThrow(new DataIntegrityViolationException("Order persistence failed"));
+
+        RecordingTransactionManager transactionManager = new RecordingTransactionManager();
+        CommitAwareSseEmitter emitter = registerCommitAwareEmitter(transactionManager);
+        ProxyFactory proxyFactory = new ProxyFactory(controller);
+        proxyFactory.setProxyTargetClass(true);
+        proxyFactory.addAdvice(new TransactionInterceptor(
+                transactionManager, new AnnotationTransactionAttributeSource()));
+        ApiController transactionalController = (ApiController) proxyFactory.getProxy();
+
+        assertThrows(DataIntegrityViolationException.class, () -> transactionalController.create(
+                new ApiController.NewOrder(
+                        "New Buyer", "Electronics", new BigDecimal("20.00"), null, null), principal));
+
+        assertEquals(1, transactionManager.rollbacks);
+        assertEquals(0, transactionManager.commits);
+        assertEquals(-1, emitter.commitsAtSend);
+        verify(customerProfiles).save(argThat(customer ->
+                customer.getProvenance() == CustomerProvenance.REAL));
+        verify(orders).save(any(OrderEntity.class));
+    }
+
+    @Test
+    void createOrderNotifiesListenersAfterTransactionCommit() {
+        when(categories.findByOwnerAndNameIgnoreCase(owner, "Electronics"))
+                .thenReturn(Optional.of(new CategoryEntity("Electronics", owner)));
+        when(customerProfiles.findByOwnerAndNameAndProvenance(owner, "New Buyer", CustomerProvenance.REAL))
+                .thenReturn(Optional.empty());
+        when(customerProfiles.existsByOwnerAndNameAndProvenance(
+                owner, "New Buyer", CustomerProvenance.UNKNOWN)).thenReturn(false);
+        when(customerProfiles.save(any(CustomerEntity.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+        when(orders.save(any(OrderEntity.class))).thenAnswer(invocation -> {
+            OrderEntity order = invocation.getArgument(0);
+            ReflectionTestUtils.setField(order, "id", 23L);
+            return order;
+        });
+
+        RecordingTransactionManager transactionManager = new RecordingTransactionManager();
+        CommitAwareSseEmitter emitter = registerCommitAwareEmitter(transactionManager);
+        ProxyFactory proxyFactory = new ProxyFactory(controller);
+        proxyFactory.setProxyTargetClass(true);
+        proxyFactory.addAdvice(new TransactionInterceptor(
+                transactionManager, new AnnotationTransactionAttributeSource()));
+        ApiController transactionalController = (ApiController) proxyFactory.getProxy();
+
+        transactionalController.create(new ApiController.NewOrder(
+                "New Buyer", "Electronics", new BigDecimal("20.00"), null, null), principal);
+
+        assertEquals(1, transactionManager.commits);
+        assertEquals(1, emitter.commitsAtSend);
+    }
+
+    @Test
+    void createOrderRequiresReviewWhenMatchingCustomerProvenanceIsUnknown() {
+        when(categories.findByOwnerAndNameIgnoreCase(owner, "Electronics"))
+                .thenReturn(Optional.of(new CategoryEntity("Electronics", owner)));
+        when(customerProfiles.findByOwnerAndNameAndProvenance(
+                owner, "Legacy Buyer", CustomerProvenance.REAL)).thenReturn(Optional.empty());
+        when(customerProfiles.existsByOwnerAndNameAndProvenance(
+                owner, "Legacy Buyer", CustomerProvenance.UNKNOWN)).thenReturn(true);
+
+        assertThrows(ResponseStatusException.class, () -> controller.create(new ApiController.NewOrder(
+                "Legacy Buyer", "Electronics", new BigDecimal("20.00"), null, null), principal));
+
+        verify(customerProfiles, never()).save(any(CustomerEntity.class));
+        verify(orders, never()).save(any(OrderEntity.class));
     }
 
     @Test
@@ -143,5 +235,51 @@ class ApiControllerTest {
         OrderEntity order = new OrderEntity(customer, "Electronics", new BigDecimal(amount), status, owner, null, demo);
         ReflectionTestUtils.setField(order, "id", orderIds.incrementAndGet());
         return order;
+    }
+
+    @SuppressWarnings("unchecked")
+    private CommitAwareSseEmitter registerCommitAwareEmitter(RecordingTransactionManager transactionManager) {
+        CommitAwareSseEmitter emitter = new CommitAwareSseEmitter(transactionManager);
+        Map<Long, CopyOnWriteArrayList<SseEmitter>> clients =
+                (Map<Long, CopyOnWriteArrayList<SseEmitter>>) ReflectionTestUtils.getField(controller, "clients");
+        clients.put(owner.getId(), new CopyOnWriteArrayList<>(List.of(emitter)));
+        return emitter;
+    }
+
+    private static class CommitAwareSseEmitter extends SseEmitter {
+        private final RecordingTransactionManager transactionManager;
+        private int commitsAtSend = -1;
+
+        private CommitAwareSseEmitter(RecordingTransactionManager transactionManager) {
+            this.transactionManager = transactionManager;
+        }
+
+        @Override
+        public void send(SseEventBuilder builder) throws IOException {
+            commitsAtSend = transactionManager.commits;
+        }
+    }
+
+    private static class RecordingTransactionManager extends AbstractPlatformTransactionManager {
+        private int commits;
+        private int rollbacks;
+
+        @Override
+        protected Object doGetTransaction() {
+            return new Object();
+        }
+
+        @Override
+        protected void doBegin(Object transaction, TransactionDefinition definition) {}
+
+        @Override
+        protected void doCommit(DefaultTransactionStatus status) {
+            commits++;
+        }
+
+        @Override
+        protected void doRollback(DefaultTransactionStatus status) {
+            rollbacks++;
+        }
     }
 }

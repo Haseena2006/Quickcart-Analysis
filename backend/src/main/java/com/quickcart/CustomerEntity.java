@@ -4,9 +4,7 @@ import jakarta.persistence.*;
 import java.time.LocalDateTime;
 
 @Entity
-@Table(name = "customers",
-       uniqueConstraints = @UniqueConstraint(name = "ux_customers_owner_name_demo",
-               columnNames = {"owner_id", "name", "demo_data"}))
+@Table(name = "customers")
 public class CustomerEntity {
     @Id @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
@@ -20,8 +18,9 @@ public class CustomerEntity {
     @Column(length = 500)
     private String address;
 
-    @Column(name = "demo_data", nullable = false)
-    private boolean demoData;
+    @Enumerated(EnumType.STRING)
+    @Column(name = "customer_provenance", nullable = false, length = 7)
+    private CustomerProvenance provenance;
 
     @Column(nullable = false)
     private LocalDateTime createdAt = LocalDateTime.now();
@@ -33,21 +32,29 @@ public class CustomerEntity {
     protected CustomerEntity() {}
 
     public CustomerEntity(String name, String email, String address, UserEntity owner) {
-        this(name, email, address, owner, false);
+        this(name, email, address, owner, CustomerProvenance.REAL);
     }
 
-    public CustomerEntity(String name, String email, String address, UserEntity owner, boolean demoData) {
+    public CustomerEntity(String name, String email, String address, UserEntity owner,
+                          CustomerProvenance provenance) {
         this.name = name;
         this.email = blankToNull(email);
         this.address = blankToNull(address);
         this.owner = owner;
-        this.demoData = demoData;
+        this.provenance = provenance;
     }
 
     public void update(String name, String email, String address) {
         this.name = name;
         this.email = blankToNull(email);
         this.address = blankToNull(address);
+    }
+
+    public void confirmAsReal() {
+        if (provenance != CustomerProvenance.UNKNOWN) {
+            throw new IllegalStateException("Only unknown customer profiles can be confirmed as real");
+        }
+        provenance = CustomerProvenance.REAL;
     }
 
     private static String blankToNull(String value) {
@@ -59,5 +66,5 @@ public class CustomerEntity {
     public String getEmail() { return email; }
     public String getAddress() { return address; }
     public LocalDateTime getCreatedAt() { return createdAt; }
-    public boolean isDemoData() { return demoData; }
+    public CustomerProvenance getProvenance() { return provenance; }
 }

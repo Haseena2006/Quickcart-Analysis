@@ -25,10 +25,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class V6MigrationPostgresIntegrationTest {
     private static final String DATABASE_URL_ENV = "QUICKCART_V6_TEST_DATABASE_URL";
+    private static final String DATABASE_PASSWORD_ENV = "QUICKCART_V6_TEST_DATABASE_PASSWORD";
     private static final String DISPOSABLE_ENV = "QUICKCART_V6_TEST_DATABASE_DISPOSABLE";
+    private String databasePassword;
 
     @Test
-    void v5BackfillAndV6KeepAmbiguousProfilesRealAndResetOnlySafeDemoProfiles() throws Exception {
+    void v5BackfillAndV6KeepAmbiguousProfilesUnknownAndResetOnlySafeDemoProfiles() throws Exception {
         String databaseUrl = System.getenv(DATABASE_URL_ENV);
         Assumptions.assumeTrue(databaseUrl != null && !databaseUrl.isBlank(),
                 "Set " + DATABASE_URL_ENV + " to a disposable local PostgreSQL database to run this integration test");
@@ -37,6 +39,9 @@ class V6MigrationPostgresIntegrationTest {
         assertTrue(databaseUrl.matches(
                         "^jdbc:postgresql://(?:localhost|127\\.0\\.0\\.1)(?::\\d+)?/quickcart_v6_test(?:\\?.*)?$"),
                 "The migration test only accepts the dedicated local quickcart_v6_test database");
+        databasePassword = System.getenv(DATABASE_PASSWORD_ENV);
+        assertTrue(databasePassword != null && !databasePassword.isBlank(),
+                "Set " + DATABASE_PASSWORD_ENV + " to the local quickcart_v6_test PostgreSQL password");
 
         String schema = "v6_" + UUID.randomUUID().toString().replace("-", "");
         boolean schemaCreated = false;
@@ -72,55 +77,57 @@ class V6MigrationPostgresIntegrationTest {
             assertTrue(scalarBoolean(databaseUrl, schema,
                     "SELECT to_regclass('ux_customers_owner_name') IS NULL"));
             assertFalse(scalarBoolean(databaseUrl, schema,
+                    "SELECT to_regclass('ux_customers_owner_name_real_unknown') IS NULL"));
+            assertFalse(scalarBoolean(databaseUrl, schema,
                     "SELECT to_regclass('ux_customers_owner_name_demo') IS NULL"));
-            assertEquals(8, scalarLong(databaseUrl, schema, "SELECT count(*) FROM customers"));
+            assertEquals(7, scalarLong(databaseUrl, schema, "SELECT count(*) FROM customers"));
             assertEquals(6, scalarLong(databaseUrl, schema, "SELECT count(*) FROM orders"));
             assertEquals(realOrderAssociations, realOrderAssociations(databaseUrl, schema));
             assertEquals(existingCustomerFields, existingCustomerFields(databaseUrl, schema));
             assertEquals(existingProducts, tableContents(databaseUrl, schema, "products"));
             assertEquals(existingCategories, tableContents(databaseUrl, schema, "categories"));
 
-            assertEquals(5, scalarLong(databaseUrl, schema,
-                    "SELECT count(*) FROM customers WHERE id <= 5 AND demo_data = FALSE"),
-                    "Every pre-existing profile must remain classified as real");
+            assertEquals(4, scalarLong(databaseUrl, schema,
+                    "SELECT count(*) FROM customers WHERE id <= 4 AND customer_provenance = 'UNKNOWN'"),
+                    "Every pre-existing profile must retain its ID and become unknown");
             assertEquals(1, scalarLong(databaseUrl, schema, """
                     SELECT count(*) FROM customers
-                    WHERE owner_id = 1 AND demo_data = FALSE
+                    WHERE id = 1 AND owner_id = 1 AND customer_provenance = 'UNKNOWN'
                       AND LOWER(BTRIM(name)) = 'aarav mehta'
-                    """), "The matching manual profile must remain real");
+                    """), "The matching pre-existing profile must remain unknown");
             assertEquals(1, scalarLong(databaseUrl, schema, """
                     SELECT count(*) FROM customers
-                    WHERE owner_id = 1 AND demo_data = TRUE
+                    WHERE owner_id = 1 AND customer_provenance = 'DEMO'
                       AND LOWER(BTRIM(name)) = 'aarav mehta'
                     """));
             assertEquals(1, scalarLong(databaseUrl, schema, """
                     SELECT count(*) FROM customers
-                    WHERE owner_id = 1 AND demo_data = TRUE
+                    WHERE owner_id = 1 AND customer_provenance = 'DEMO'
                       AND LOWER(BTRIM(name)) = 'diya shah'
                     """));
             assertEquals(1, scalarLong(databaseUrl, schema, """
                     SELECT count(*) FROM customers
-                    WHERE owner_id = 2 AND demo_data = TRUE
+                    WHERE owner_id = 2 AND customer_provenance = 'DEMO'
                       AND LOWER(BTRIM(name)) = 'aarav mehta'
                     """));
 
             long ownerOneDemoAarav = scalarLong(databaseUrl, schema, """
                     SELECT id FROM customers
-                    WHERE owner_id = 1 AND demo_data = TRUE
+                    WHERE owner_id = 1 AND customer_provenance = 'DEMO'
                       AND LOWER(BTRIM(name)) = 'aarav mehta'
                     """);
             long ownerOneDemoDiya = scalarLong(databaseUrl, schema, """
                     SELECT id FROM customers
-                    WHERE owner_id = 1 AND demo_data = TRUE
+                    WHERE owner_id = 1 AND customer_provenance = 'DEMO'
                       AND LOWER(BTRIM(name)) = 'diya shah'
                     """);
             long ownerTwoDemoAarav = scalarLong(databaseUrl, schema, """
                     SELECT id FROM customers
-                    WHERE owner_id = 2 AND demo_data = TRUE
+                    WHERE owner_id = 2 AND customer_provenance = 'DEMO'
                       AND LOWER(BTRIM(name)) = 'aarav mehta'
                     """);
             assertNotEquals(1, ownerOneDemoAarav,
-                    "The migrated demo profile must not reuse the manual real profile");
+                    "The migrated demo profile must not reuse the existing unknown profile");
             assertNotEquals(ownerOneDemoAarav, ownerTwoDemoAarav,
                     "Profiles with the same name must remain owner-scoped");
             assertEquals(1, scalarLong(databaseUrl, schema,
@@ -136,7 +143,7 @@ class V6MigrationPostgresIntegrationTest {
                     FROM orders o
                     JOIN customers c ON c.id = o.customer_id
                     WHERE o.demo_data = TRUE
-                      AND (c.demo_data IS DISTINCT FROM TRUE
+                      AND (c.customer_provenance IS DISTINCT FROM 'DEMO'
                            OR c.owner_id IS DISTINCT FROM o.owner_id
                            OR LOWER(BTRIM(c.name)) IS DISTINCT FROM LOWER(BTRIM(o.customer_name)))
                     """), "Demo orders must link only to same-owner demo profiles");
@@ -149,20 +156,21 @@ class V6MigrationPostgresIntegrationTest {
                 assertEquals(association.getValue(), associationsAfterReset.get(association.getKey()));
             }
             assertEquals(1, scalarLong(databaseUrl, schema,
-                    "SELECT count(*) FROM customers WHERE id = 1 AND demo_data = FALSE"),
-                    "The manually created profile must survive demo reset");
+                    "SELECT count(*) FROM customers WHERE id = 1 AND customer_provenance = 'UNKNOWN'"),
+                    "The pre-existing profile must survive demo reset as unknown");
             assertEquals(1, scalarLong(databaseUrl, schema,
-                    "SELECT count(*) FROM customers WHERE id = 2 AND demo_data = FALSE"),
-                    "The profile linked to a real order must remain real");
+                    "SELECT count(*) FROM customers WHERE id = 2 AND customer_provenance = 'UNKNOWN'"),
+                    "The profile linked to a real order must remain unknown");
             assertEquals(1, scalarLong(databaseUrl, schema,
-                    "SELECT count(*) FROM customers WHERE id = 90 AND demo_data = TRUE"),
+                    "SELECT count(*) FROM customers WHERE id = 90 AND customer_provenance = 'DEMO'"),
                     "Reset must preserve even a demo-marked profile that has a real order");
             assertEquals(0, scalarLong(databaseUrl, schema,
                     "SELECT count(*) FROM customers WHERE id IN ("
                             + ownerOneDemoAarav + ", " + ownerOneDemoDiya + ")"),
                     "Reset should remove only safe demo profiles for the selected owner");
             assertEquals(1, scalarLong(databaseUrl, schema,
-                    "SELECT count(*) FROM customers WHERE id = " + ownerTwoDemoAarav + " AND owner_id = 2 AND demo_data = TRUE"),
+                    "SELECT count(*) FROM customers WHERE id = " + ownerTwoDemoAarav
+                            + " AND owner_id = 2 AND customer_provenance = 'DEMO'"),
                     "Reset must not delete another owner's demo profile");
             assertEquals(1, scalarLong(databaseUrl, schema,
                     "SELECT count(*) FROM orders WHERE id = 7 AND customer_id = 90 AND demo_data = FALSE"));
@@ -174,15 +182,19 @@ class V6MigrationPostgresIntegrationTest {
                     "SELECT count(*) FROM products WHERE id = 3 AND owner_id = 2 AND demo_data = TRUE"));
             assertEquals(existingCategories, tableContents(databaseUrl, schema, "categories"));
         } finally {
-            if (schemaCreated) {
-                dropDisposableSchema(databaseUrl, schema);
+            try {
+                if (schemaCreated) {
+                    dropDisposableSchema(databaseUrl, schema);
+                }
+            } finally {
+                databasePassword = null;
             }
         }
     }
 
     private Flyway flyway(String databaseUrl, String schema, String targetVersion) {
         return Flyway.configure()
-                .dataSource(databaseUrl, null, null)
+                .dataSource(databaseUrl, "postgres", databasePassword)
                 .schemas(schema)
                 .defaultSchema(schema)
                 .createSchemas(false)
@@ -193,7 +205,7 @@ class V6MigrationPostgresIntegrationTest {
     }
 
     private void createDisposableSchema(String databaseUrl, String schema) throws SQLException {
-        try (Connection connection = DriverManager.getConnection(databaseUrl);
+        try (Connection connection = DriverManager.getConnection(databaseUrl, "postgres", databasePassword);
              Statement statement = connection.createStatement()) {
             assertEquals("quickcart_v6_test", scalarString(connection, "SELECT current_database()"));
             statement.execute("CREATE SCHEMA \"" + schema + "\"");
@@ -201,7 +213,7 @@ class V6MigrationPostgresIntegrationTest {
     }
 
     private void dropDisposableSchema(String databaseUrl, String schema) throws SQLException {
-        try (Connection connection = DriverManager.getConnection(databaseUrl);
+        try (Connection connection = DriverManager.getConnection(databaseUrl, "postgres", databasePassword);
              Statement statement = connection.createStatement()) {
             assertEquals("quickcart_v6_test", scalarString(connection, "SELECT current_database()"));
             statement.execute("DROP SCHEMA IF EXISTS \"" + schema + "\" CASCADE");
@@ -252,8 +264,7 @@ class V6MigrationPostgresIntegrationTest {
                         (1, 'Aarav Mehta', 'manual@example.com', 'Manual real profile', 1),
                         (2, 'Rhea Sen', 'rhea@example.com', 'Has a real order', 1),
                         (3, 'Diya Shah', NULL, NULL, 1),
-                        (4, ' diya shah ', NULL, NULL, 1),
-                        (5, 'Aarav Mehta', 'owner-two@example.com', 'Other owner', 2)
+                        (4, 'Aarav Mehta', 'owner-two@example.com', 'Other owner', 2)
                     """);
             statement.execute("ALTER SEQUENCE customers_id_seq RESTART WITH 100");
         }
@@ -263,8 +274,8 @@ class V6MigrationPostgresIntegrationTest {
         try (Connection connection = connection(databaseUrl, schema);
              Statement statement = connection.createStatement()) {
             statement.execute("""
-                    INSERT INTO customers (id, name, owner_id, demo_data)
-                    VALUES (90, 'Real order protection', 1, TRUE)
+                    INSERT INTO customers (id, name, owner_id, customer_provenance)
+                    VALUES (90, 'Real order protection', 1, 'DEMO')
                     """);
             statement.execute("""
                     INSERT INTO orders (id, customer_name, category, amount, status, owner_id, demo_data, customer_id)
@@ -292,7 +303,7 @@ class V6MigrationPostgresIntegrationTest {
     }
 
     private Connection connection(String databaseUrl, String schema) throws SQLException {
-        Connection connection = DriverManager.getConnection(databaseUrl);
+        Connection connection = DriverManager.getConnection(databaseUrl, "postgres", databasePassword);
         try (Statement statement = connection.createStatement()) {
             statement.execute("SET search_path TO \"" + schema + "\"");
         } catch (SQLException exception) {

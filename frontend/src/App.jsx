@@ -44,6 +44,7 @@ export default function App() {
   const [products, setProducts] = useState([]);
   const [categories, setCategories] = useState([]);
   const [customers, setCustomers] = useState([]);
+  const [unknownCustomers, setUnknownCustomers] = useState([]);
   const [customerLoadState, setCustomerLoadState] = useState({ mode: null, status: 'loading' });
   const refreshRequestId = useRef(0);
   const [loading, setLoading] = useState(false);
@@ -100,6 +101,7 @@ export default function App() {
     setProducts([]);
     setCategories([]);
     setCustomers([]);
+    setUnknownCustomers([]);
     setCustomerLoadState({ mode: false, status: 'loading' });
     setWorkspaceError('');
     setNotifications([]);
@@ -120,6 +122,7 @@ export default function App() {
     setOrders([]);
     setProducts([]);
     setCustomers([]);
+    setUnknownCustomers([]);
     setCustomerLoadState({ mode: nextMode, status: 'loading' });
     setDemoMode(nextMode);
   }
@@ -133,18 +136,20 @@ export default function App() {
     }
     try {
       const params = { demo: demoMode, from: dateFrom || undefined, to: dateTo || undefined };
-      const [summary, orderResponse, productResponse, categoryResponse, profileResponse] = await Promise.all([
+      const [summary, orderResponse, productResponse, categoryResponse, profileResponse, unknownProfileResponse] = await Promise.all([
         api.get('/dashboard/overview', { params }),
         api.get('/orders', { params: { demo: demoMode } }),
         api.get('/products', { params: { demo: demoMode } }),
         api.get('/categories'),
-        api.get('/customer-profiles', { params: { demo: demoMode } })
+        api.get('/customer-profiles', { params: { demo: demoMode } }),
+        api.get('/customer-profiles', { params: { provenance: 'UNKNOWN' } })
       ]);
       if (requestId !== refreshRequestId.current) return false;
       setOverview(summary.data);
       setOrders(Array.isArray(orderResponse.data) ? orderResponse.data : []);
       setProducts(Array.isArray(productResponse.data) ? productResponse.data : []);
       setCustomers(Array.isArray(profileResponse.data) ? profileResponse.data : []);
+      setUnknownCustomers(Array.isArray(unknownProfileResponse.data) ? unknownProfileResponse.data : []);
       setCategories(Array.isArray(categoryResponse.data) ? categoryResponse.data : []);
       setCustomerLoadState({ mode: demoMode, status: 'ready' });
       return true;
@@ -165,6 +170,7 @@ export default function App() {
     setOrders([]);
     setProducts([]);
     setCustomers([]);
+    setUnknownCustomers([]);
     setWorkspaceError('');
     setCustomerLoadState({ mode: demoMode, status: 'loading' });
   }, [demoMode]);
@@ -274,6 +280,21 @@ export default function App() {
       notify(customerEditing ? 'Customer updated' : 'Customer added');
     } catch (error) {
       notify(error.response?.data?.message || 'Customer could not be saved');
+    }
+  }
+
+  async function confirmCustomerAsReal(customer) {
+    if (!window.confirm(`Confirm ${customer.name} as a real customer profile?`)) return;
+    try {
+      await api.post(`/customer-profiles/${customer.id}/confirm-real`);
+      const refreshed = await refresh(true);
+      if (!refreshed) {
+        notify('Customer was confirmed, but the list could not be refreshed');
+        return;
+      }
+      notify('Customer provenance confirmed as real');
+    } catch (error) {
+      notify(error.response?.data?.message || 'Customer provenance could not be updated');
     }
   }
 
@@ -848,6 +869,13 @@ export default function App() {
                       action={!demoMode && <button className="button primary" onClick={() => { setCustomerEditing(null); setCustomerForm({ name: '', email: '', address: '' }); setModal('customer'); }}><Plus size={15} /> Add customer</button>}
                     />
                   )}
+                  {!demoMode && unknownCustomers.length > 0 && (
+                    <section className="customer-provenance-review" aria-label="Customers needing provenance review">
+                      <PanelTitle title="Needs provenance review"
+                        desc="Legacy profiles excluded from Real and Demo views until you confirm their source." />
+                      <UnknownCustomerTable customers={unknownCustomers} onConfirm={confirmCustomerAsReal} />
+                    </section>
+                  )}
                 </section>
               )}
 
@@ -998,7 +1026,7 @@ export default function App() {
             </div>}
           </> : modal === 'order' ? <>
             <label>Customer name<input list="real-customer-options" value={orderForm.customerName} onChange={event => setOrderForm({ ...orderForm, customerName: event.target.value })} placeholder="Select or enter a customer name" required minLength="2" maxLength="120" />
-              <datalist id="real-customer-options">{customers.filter(customer => !customer.demoData).map(customer => <option key={customer.id} value={customer.name} />)}</datalist>
+              <datalist id="real-customer-options">{customers.filter(customer => customer.provenance === 'REAL').map(customer => <option key={customer.id} value={customer.name} />)}</datalist>
             </label>
             <label>Category<select value={orderForm.category} onChange={event => setOrderForm({ ...orderForm, category: event.target.value })} required>
               <option value="" disabled>Select a category</option>{categories.map(category => <option key={category.id} value={category.name}>{category.name}</option>)}
@@ -1141,6 +1169,19 @@ function DetailField({ label, value, highlight = false }) {
 
 function CustomerTable({ customers, canManage, onEdit, onDelete }) {
   return customers.length ? <div className="table-scroll"><table><thead><tr><th>CUSTOMER</th><th>ORDERS</th><th>TOTAL SPENT</th><th>LAST ORDER</th><th>SEGMENT</th>{canManage && <th />}</tr></thead><tbody>{customers.map(customer => <tr key={customer.id}><td><div className="customer-cell"><div className="avatar pale">{customer.name.slice(0, 1).toUpperCase()}</div><div><strong>{customer.name}</strong>{customer.email && <small>{customer.email}</small>}</div></div></td><td>{customer.orders}</td><td className="amount">{money(customer.spent)}</td><td>{dateFmt(customer.last)}</td><td><span className="status-badge good">{customer.orders > 3 ? 'Returning' : 'Customer'}</span></td>{canManage && <td><div className="row-actions"><button className="icon-button" onClick={() => onEdit(customer)} title="Edit customer"><Pencil size={15} /></button><button className="icon-button danger-icon" onClick={() => onDelete(customer)} title="Delete customer"><Trash2 size={15} /></button></div></td>}</tr>)}</tbody></table></div> : <Empty icon={Users} title="No customers found" text="No matching customer profiles in this data view." />;
+}
+
+function UnknownCustomerTable({ customers, onConfirm }) {
+  return <div className="table-scroll"><table>
+    <thead><tr><th>CUSTOMER</th><th>REAL ORDERS</th><th>DEMO ORDERS</th><th>REVIEW</th></tr></thead>
+    <tbody>{customers.map(customer => <tr key={customer.id}>
+      <td><div className="customer-cell"><div className="avatar pale">{customer.name.slice(0, 1).toUpperCase()}</div>
+        <div><strong>{customer.name}</strong>{customer.email && <small>{customer.email}</small>}</div></div></td>
+      <td>{customer.realOrders}</td>
+      <td>{customer.demoOrders}</td>
+      <td><button className="button secondary" onClick={() => onConfirm(customer)}>Confirm as real</button></td>
+    </tr>)}</tbody>
+  </table></div>;
 }
 
 function ReportCard({ icon: Icon, title, desc, onClick }) {

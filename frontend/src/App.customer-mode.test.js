@@ -16,8 +16,11 @@ vi.mock('./api', () => ({
 import api from './api';
 import App from './App';
 
-const demoCustomers = [{ id: 11, name: 'Demo Buyer', orders: 1, spent: 12, demoData: true }];
-const realCustomers = [{ id: 22, name: 'Real Buyer', orders: 1, spent: 25, demoData: false }];
+const demoCustomers = [{ id: 11, name: 'Demo Buyer', orders: 1, spent: 12, provenance: 'DEMO' }];
+const realCustomers = [{ id: 22, name: 'Real Buyer', orders: 1, spent: 25, provenance: 'REAL' }];
+const unknownCustomers = [{
+  id: 33, name: 'Legacy Buyer', provenance: 'UNKNOWN', realOrders: 0, demoOrders: 1
+}];
 
 function deferred() {
   let resolve;
@@ -76,6 +79,9 @@ describe('customer data mode switching', () => {
         return Promise.resolve({ data: [] });
       }
       if (path === '/customer-profiles') {
+        if (options.params?.provenance === 'UNKNOWN') {
+          return Promise.resolve({ data: unknownCustomers });
+        }
         return options.params?.demo
           ? demoCustomerRequest
           : Promise.resolve({ data: realCustomers });
@@ -140,5 +146,31 @@ describe('customer data mode switching', () => {
     expect(findButton('Demo Data')).toBeTruthy();
     expect(findButton('Real Data').getAttribute('aria-pressed')).toBe('true');
     expect(api.get).toHaveBeenCalledWith('/customer-profiles', { params: { demo: false } });
+  });
+
+  it('shows unknown profiles only in a separate review section, never the real customer table', async () => {
+    await renderApp(Promise.resolve({ data: demoCustomers }));
+    await act(async () => findButton('Customers').click());
+
+    const review = container.querySelector('.customer-provenance-review');
+    expect(review?.textContent).toContain('Legacy Buyer');
+    expect(container.querySelector('.panel.full-panel > .table-scroll')?.textContent)
+      .not.toContain('Legacy Buyer');
+
+    await act(async () => findButton('Demo Data').click());
+    await settle();
+    expect(container.querySelector('.customer-provenance-review')).toBeNull();
+    expect(container.textContent).not.toContain('Legacy Buyer');
+  });
+
+  it('requires explicit confirmation before promoting an unknown profile to real', async () => {
+    await renderApp(Promise.resolve({ data: demoCustomers }));
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    api.post.mockResolvedValue({ data: {} });
+    await act(async () => findButton('Customers').click());
+    await act(async () => findButton('Confirm as real').click());
+    await settle();
+
+    expect(api.post).toHaveBeenCalledWith('/customer-profiles/33/confirm-real');
   });
 });
